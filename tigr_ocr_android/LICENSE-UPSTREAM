@@ -1,0 +1,11 @@
+No third-party source code is included. The package derives from tigr_ocr (same author,
+MIT or Apache-2.0).
+
+weights.tg was trained by tools/train on images rendered from these inputs. No font file and
+no word list is distributed with the module.
+
+Fonts: Roboto, Noto Serif, Source Sans Pro, Droid Sans Mono, Cutive Mono, Coming Soon,
+Carrois Gothic SC and Dancing Script, all from Android system images (Apache-2.0 or SIL OFL).
+
+Words: generated Vietnamese syllables, a short hand-written list of interface strings, and
+identifiers and words from the source and documentation of the Tigr compiler.

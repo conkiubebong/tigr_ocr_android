@@ -1,0 +1,144 @@
+"""Find a string in recognised lines, forgiving case and the odd misread letter."""
+from tigr_ocr_android import TextLine, Word
+
+_LOWER = "aăâbcdđeêfghijklmnoôơpqrstuưvwxyzáàảãạắằẳẵặấầẩẫậéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ"
+_UPPER = "AĂÂBCDĐEÊFGHIJKLMNOÔƠPQRSTUƯVWXYZÁÀẢÃẠẮẰẲẴẶẤẦẨẪẬÉÈẺẼẸẾỀỂỄỆÍÌỈĨỊÓÒỎÕỌỐỒỔỖỘỚỜỞỠỢÚÙỦŨỤỨỪỬỮỰÝỲỶỸỴ"
+
+
+def _table() -> dict[str, str]:
+    small: list[str] = []
+    for ch in _LOWER:
+        small.append(ch)
+    out: dict[str, str] = {}
+    i = 0
+    for ch in _UPPER:
+        out[ch] = small[i]
+        i += 1
+    return out
+
+
+def fold(text: str) -> list[str]:
+    """Lower-case letters (Vietnamese included), one string per character."""
+    table = _table()
+    out: list[str] = []
+    for ch in text:
+        out.append(table[ch] if ch in table else ch)
+    return out
+
+
+def errors(query: list[str], line: list[str]) -> int:
+    """Edits needed for `query` to appear somewhere inside `line`."""
+    row: list[int] = []
+    for i in range(len(query) + 1):
+        row.append(i)
+    best = len(query)
+    for ch in line:
+        diagonal = 0
+        for i in range(1, len(query) + 1):
+            above = row[i]
+            cost = diagonal if query[i - 1] == ch else diagonal + 1
+            row[i] = min(cost, min(above, row[i - 1]) + 1)
+            diagonal = above
+        best = min(best, row[len(query)])
+    return best
+
+
+def find(lines: list[TextLine], query: str, exact: bool = False) -> list[TextLine]:
+    """Lines holding `query`: those with the fewest errors, in reading order.
+
+    One wrong character is accepted for every eight of the query; `exact`
+    requires the whole line to equal it (case still ignored).
+    """
+    wanted = fold(query)
+    if len(wanted) == 0:
+        raise ValueError("text to find is empty")
+    allowed = len(wanted) // 8
+    out: list[TextLine] = []
+    best = allowed + 1
+    for line in lines:
+        have = fold(line.text)
+        count = errors(wanted, have)
+        if exact:
+            count = max(count, abs(len(have) - len(wanted)))
+        if count < best:
+            best = count
+            out = []
+        if count == best and count <= allowed:
+            out.append(line)
+    return out
+
+
+class Match:
+    """Where the found text is: the box of the words that hold it, not of the whole line."""
+
+    def __init__(self, text: str, left: int, top: int, right: int, bottom: int, line: TextLine):
+        self.text = text
+        self.left = left
+        self.top = top
+        self.right = right
+        self.bottom = bottom
+        self.line = line
+
+    def tap_x(self) -> int:
+        return (self.left + self.right) // 2
+
+    def tap_y(self) -> int:
+        return (self.top + self.bottom) // 2
+
+
+def _span(query: list[str], line: list[str]) -> tuple[int, int]:
+    """Characters [start, end) of `line` closest to `query`; the first such place."""
+    row: list[int] = []
+    since: list[int] = []
+    for i in range(len(query) + 1):
+        row.append(i)
+        since.append(0)
+    best = len(query) + 1
+    start = 0
+    end = 0
+    for j in range(len(line)):
+        diagonal = 0
+        diagonal_since = j
+        row[0] = 0
+        since[0] = j + 1
+        for i in range(1, len(query) + 1):
+            above = row[i]
+            above_since = since[i]
+            cost = diagonal if query[i - 1] == line[j] else diagonal + 1
+            origin = diagonal_since
+            if above + 1 < cost:
+                cost = above + 1
+                origin = above_since
+            if row[i - 1] + 1 < cost:
+                cost = row[i - 1] + 1
+                origin = since[i - 1]
+            row[i] = cost
+            since[i] = origin
+            diagonal = above
+            diagonal_since = above_since
+        if row[len(query)] < best:
+            best = row[len(query)]
+            start = since[len(query)]
+            end = j + 1
+    return (start, end)
+
+
+def locate(lines: list[TextLine], query: str, exact: bool = False) -> list[Match]:
+    """`find`, narrowed to the words that hold the query: what to tap."""
+    wanted = fold(query)
+    out: list[Match] = []
+    for line in find(lines, query, exact):
+        start, end = _span(wanted, fold(line.text))
+        left = line.right
+        right = line.left
+        parts: list[str] = []
+        for word in line.words:
+            if word.end > start and word.start < end:
+                left = min(left, word.left)
+                right = max(right, word.right)
+                parts.append(word.text)
+        if len(parts) == 0 or right <= left:
+            out.append(Match(line.text, line.left, line.top, line.right, line.bottom, line))
+        else:
+            out.append(Match(" ".join(parts), left, line.top, right, line.bottom, line))
+    return out

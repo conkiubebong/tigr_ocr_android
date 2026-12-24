@@ -1,0 +1,44 @@
+"""Word boxes and `locate`, on a line drawn from rectangles."""
+from tigr_ocr_android import TextLine, Word
+from tigr_ocr_android.lines import Box
+from tigr_ocr_android.search import locate
+from tigr_ocr_android.words import split_words
+
+WIDE = 200
+
+
+def check(ok: bool, what: str):
+    if not ok:
+        raise AssertionError(what)
+
+
+def main():
+    grey = bytearray(WIDE * 40)
+    for i in range(len(grey)):
+        grey[i] = u8(255)
+    # two "words": ink in columns 10..40 and 70..120
+    for y in range(12, 28):
+        for x in range(10, 41):
+            grey[y * WIDE + x] = u8(0)
+        for x in range(70, 121):
+            grey[y * WIDE + x] = u8(0)
+    box = Box(10, 12, 121, 28)
+    columns: list[int] = [3, 10, 20, 31, 44]
+    words = split_words(grey, WIDE, box, "ab cd", columns)
+    check(len(words) == 2, "two words")
+    check(words[0].text == "ab" and words[0].left == 10 and words[0].right == 41, "first word box")
+    check(words[1].text == "cd" and words[1].left == 70 and words[1].right == 121, "second word box")
+
+    lines: list[TextLine] = [TextLine("Xin chào bạn", box, 1.0, [Word("Xin", 0, 3, 10, 40),
+                                                             Word("chào", 4, 8, 50, 90),
+                                                             Word("bạn", 9, 12, 100, 120)])]
+    found = locate(lines, "CHÀO")
+    check(len(found) == 1 and found[0].left == 50 and found[0].right == 90, "one word")
+    check(found[0].tap_x() == 70 and found[0].tap_y() == 20, "tap point")
+    found = locate(lines, "chào bạn")
+    check(found[0].left == 50 and found[0].right == 120 and found[0].text == "chào bạn", "two words")
+    check(len(locate(lines, "không có")) == 0, "absent text")
+    print("word tests passed")
+
+
+main()

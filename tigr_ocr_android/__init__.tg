@@ -1,0 +1,57 @@
+"""Pure-Tigr OCR for Android screens.
+
+    reader = Reader()
+    for line in reader.read(grey, width, height):
+        print(line.text, line.left, line.top)
+"""
+
+from tigr_ocr_android.lines import Box, grey_from_pixels, find_lines, cut, signature
+from tigr_ocr_android.net import Network, Reading, recognise
+from tigr_ocr_android.words import Word, split_words
+
+
+class TextLine:
+    def __init__(self, text: str, box: Box, confidence: float, words: list[Word]):
+        self.text = text
+        self.left = box.left
+        self.top = box.top
+        self.right = box.right
+        self.bottom = box.bottom
+        self.confidence = confidence
+        self.words = words
+
+
+_CACHED = 2000
+
+
+class Reader:
+    cache: dict[str, Reading]
+
+    def __init__(self):
+        self.net = Network()
+        self.cache = {}
+
+    def remember(self, key: str, text: str, confidence: float, columns: list[int]) -> None:
+        if len(self.cache) >= _CACHED:
+            self.cache = {}
+        self.cache[key] = Reading(text, confidence, columns)
+
+    def read_box(self, grey: bytearray, width: int, height: int, box: Box) -> TextLine:
+        """Read one line whose box is already known. An unchanged line is not recognised again."""
+        key = signature(grey, width, height, box)
+        if key not in self.cache:
+            strip = cut(grey, width, height, box)
+            reading = recognise(self.net, strip.pixels, strip.width)
+            self.remember(key, reading.text, reading.confidence, reading.columns)
+        known = self.cache[key]
+        words = split_words(grey, width, box, known.text, known.columns)
+        return TextLine(known.text, box, known.confidence, words)
+
+    def read(self, grey: bytearray, width: int, height: int, min_confidence: float = 0.6) -> list[TextLine]:
+        """Every text line of a grey image, top to bottom."""
+        out: list[TextLine] = []
+        for box in find_lines(grey, width, height):
+            line = self.read_box(grey, width, height, box)
+            if line.text != "" and line.confidence >= min_confidence:
+                out.append(line)
+        return out

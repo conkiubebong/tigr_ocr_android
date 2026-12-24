@@ -1,0 +1,386 @@
+# Trains the recogniser in Tigr. One master holds the optimiser; worker processes
+# draw their own lines, run forward and backward, and leave gradients in shared memory.
+#
+#   train.exe --fonts DIR --corpus LIST [--steps 40000] [--workers 32] [--batch 6]
+#             [--lr 0.004] [--out work/model] [--resume]
+import fs
+import mem
+import math
+import sys
+import time
+from data import Source, Random, Sample
+from model import Net, ctc
+from ops import like, Tensor
+from common import corpus_files, pool_of, load_batch, evaluate, read_floats, Score
+from tigr_ocr_android.charset import CHARSET
+
+
+@extern("C", dll="kernel32.dll", name="CreateFileMappingW")
+def c_mapping(file: i64, attributes: usize, protect: i32, high: i32, low: i32, name: usize) -> i64: pass
+@extern("C", dll="kernel32.dll", name="MapViewOfFile")
+def c_view(mapping: i64, access: i32, high: i32, low: i32, size: usize) -> usize: pass
+@extern("C", dll="kernel32.dll", name="CreateProcessW")
+def c_process(app: usize, command: usize, pa: usize, ta: usize, inherit: i32, flags: i32, env: usize,
+              cwd: usize, startup: usize, info: usize) -> i32: pass
+@extern("C", dll="kernel32.dll", name="GetCurrentProcessId")
+def c_pid() -> i32: pass
+@extern("C", dll="kernel32.dll", name="OpenProcess")
+def c_open(access: i32, inherit: i32, pid: i32) -> i64: pass
+@extern("C", dll="kernel32.dll", name="GetExitCodeProcess")
+def c_exit_code(process: i64, code: usize) -> i32: pass
+@extern("C", dll="kernel32.dll", name="CloseHandle")
+def c_close(handle: i64) -> i32: pass
+@extern("C", dll="kernel32.dll", name="WaitForSingleObject")
+def c_wait(handle: i64, milliseconds: i32) -> i32: pass
+@extern("C", dll="kernel32.dll")
+def Sleep(milliseconds: u32) -> None: pass
+@extern("C", dll="kernel32.dll", name="MoveFileExW")
+def c_move(source: usize, target: usize, flags: i32) -> i32: pass
+
+_STEP = 0
+_DONE = 8
+_STOP = 16
+_LOSS = 64
+_PARAMS = 1024
+_MAX_WORKERS = 64
+
+
+class Options:
+    def __init__(self):
+        self.fonts = ""
+        self.corpus = ""
+        self.out = "work/model"
+        self.steps = 40000
+        self.workers = 32
+        self.batch = 6
+        self.lr = 0.004
+        self.every = 1000
+        self.resume = False
+        self.worker = -1
+        self.shared = ""
+        self.parent = 0
+        self.start = 0
+        self.late = 0  # 1: replaces a worker that died
+
+
+def parse(args: list[str]) -> Options:
+    o = Options()
+    i = 1
+    while i < len(args):
+        name = args[i]
+        if name == "--resume":
+            o.resume = True
+            i += 1
+            continue
+        if i + 1 >= len(args):
+            raise ValueError("no value for " + name)
+        value = args[i + 1]
+        i += 2
+        if name == "--fonts":
+            o.fonts = value
+        elif name == "--corpus":
+            o.corpus = value
+        elif name == "--out":
+            o.out = value
+        elif name == "--steps":
+            o.steps = int(value)
+        elif name == "--workers":
+            o.workers = int(value)
+        elif name == "--batch":
+            o.batch = int(value)
+        elif name == "--lr":
+            o.lr = float(value)
+        elif name == "--every":
+            o.every = int(value)
+        elif name == "--worker":
+            o.worker = int(value)
+        elif name == "--shared":
+            o.shared = value
+        elif name == "--parent":
+            o.parent = int(value)
+        elif name == "--start":
+            o.start = int(value)
+        elif name == "--late":
+            o.late = int(value)
+        else:
+            raise ValueError("unknown option " + name)
+    if o.fonts == "" or o.corpus == "":
+        raise ValueError("--fonts and --corpus are required")
+    if o.workers < 1 or o.workers > _MAX_WORKERS:
+        raise ValueError("--workers must be 1..64")
+    return o
+
+
+def running_floats(net: Net) -> int:
+    total = 0
+    for norm in net.norms():
+        total += norm.channels * 2
+    return total
+
+
+def attach_running(net: Net, address: int):
+    """Moves the running statistics of every norm into the block at `address`."""
+    at = address
+    for norm in net.norms():
+        mem.copy(at, norm.running, norm.channels * 8)
+        norm.running = at
+        at += norm.channels * 8
+
+
+def shared_memory(name: str, size: int) -> int:
+    mapping = c_mapping(i64(-1), usize(0), i32(4), i32(0), i32(size), usize(mem.wstr(name)))
+    if int(mapping) == 0:
+        raise ValueError("cannot create the shared memory")
+    address = int(c_view(mapping, i32(983071), i32(0), i32(0), usize(size)))
+    if address == 0:
+        raise ValueError("cannot map the shared memory")
+    return address
+
+
+def worker_block(address: int, index: int, params: int, running: int) -> int:
+    return address + _PARAMS + params * 4 + index * (params + running) * 4
+
+
+def worker(o: Options):
+    net = Net(len(CHARSET) + 1, 1)
+    params = net.store.used
+    running = running_floats(net)
+    size = _PARAMS + params * 4 + o.workers * (params + running) * 4
+    address = shared_memory(o.shared, size)
+    block = worker_block(address, o.worker, params, running)
+    mem.free(net.store.p)
+    mem.free(net.store.g)
+    net.store.p = address + _PARAMS
+    net.store.g = block
+    keep = block + params * 4
+    at = keep
+    for norm in net.norms():
+        norm.running = at
+        at += norm.channels * 8
+    master = c_open(i32(1048576), i32(0), i32(o.parent))  # SYNCHRONIZE
+
+    source = Source(o.fonts, corpus_files(o.corpus))
+    random = Random(o.worker + 1 + (o.start + 1) * 977)
+    groups = 8
+    pool: list[Sample] = []
+    order: list[int] = [0] * groups
+    seen = o.start
+    if o.late == 0:
+        mem.atomic_add(address + _DONE, 1)
+    while True:
+        spins = 0
+        while mem.atomic_load(address + _STEP) == seen:
+            Sleep(u32(0))
+            spins += 1
+            if spins % 4096 == 0:
+                if int(c_wait(master, i32(0))) == 0:
+                    return
+                Sleep(u32(1))
+        if mem.atomic_load(address + _STOP) != 0:
+            return
+        seen = mem.atomic_load(address + _STEP)
+        turn = (seen - o.start - 1) % groups
+        if turn == 0 or len(pool) == 0:
+            pool = pool_of(source, random, o.batch * groups)
+            # every worker shuffles alike, so one step has batches of one width class
+            shared = Random(seen)
+            for i in range(groups):
+                order[i] = i
+            for i in range(groups - 1):
+                j = i + shared.below(groups - i)
+                held = order[i]
+                order[i] = order[j]
+                order[j] = held
+        batch: list[Sample] = []
+        for i in range(o.batch):
+            batch.append(pool[order[turn] * o.batch + i])
+        x = load_batch(net, batch)
+        logits = net.forward(x, True)
+        grad = like(net.arena, logits)
+        loss = 0.0
+        for n in range(len(batch)):
+            sample = batch[n]
+            length = float(len(sample.labels))
+            value = ctc(logits, n, sample.width // 4, sample.labels, grad, 1.0 / (length * float(len(batch))))
+            if value >= 0.0:
+                loss += value / (length * float(len(batch)))
+        mem.fill(net.store.g, 0, params * 4)
+        net.backward(grad)
+        mem.atomic_store(address + _LOSS + o.worker * 8, int(loss * 1000000.0))
+        mem.atomic_add(address + _DONE, 1)
+
+
+def write_floats(path: str, addresses: list[int], counts: list[int]):
+    data: list[int] = []
+    for k in range(len(addresses)):
+        for i in range(counts[k] * 4):
+            data.append(int(mem.read_u8(addresses[k] + i)))
+    fs.write_bytes(path + ".tmp", data)
+    if int(c_move(usize(mem.wstr(path + ".tmp")), usize(mem.wstr(path)), i32(1))) == 0:
+        raise ValueError("cannot replace " + path)
+
+
+def rate(step: int, steps: int, peak: float) -> float:
+    """One cycle: up over the first 5%, then a smooth fall to almost nothing."""
+    up = max(steps // 20, 1)
+    if step <= up:
+        x = float(step) / float(up)
+        return peak * (0.04 + 0.96 * x * x * (3.0 - 2.0 * x))
+    x = float(step - up) / float(max(steps - up, 1))
+    return peak * max(1.0 - x * x * (3.0 - 2.0 * x), 0.0001)
+
+
+def adamw(net: Net, lr: float, step: int, b1t: float, b2t: float):
+    store = net.store
+    count = store.used
+    # m = 0.9 m + 0.1 g
+    mem.muladd_f32_span(store.m, store.m, count, -0.1)
+    mem.muladd_f32_span(store.m, store.g, count, 0.1)
+    up = 1.0 / (1.0 - b1t)
+    vp = 1.0 / (1.0 - b2t)
+    for k in range(len(store.starts)):
+        shrink = 1.0 - lr * 0.02 if store.decays[k] else 1.0
+        start = store.starts[k]
+        for i in range(start, start + store.counts[k]):
+            at = i * 4
+            g = mem.read_f32(store.g + at)
+            v = mem.read_f32(store.v + at) * 0.999 + g * g * 0.001
+            mem.write_f32(store.v + at, v)
+            change = lr * mem.read_f32(store.m + at) * up / (math.sqrt(v * vp) + 0.00000001)
+            mem.write_f32(store.p + at, mem.read_f32(store.p + at) * shrink - change)
+
+
+def start_worker(program: str, o: Options, index: int, shared: str, late: int) -> int:
+    line = "\"" + program + "\" --worker " + str(index) + " --shared " + shared
+    line += " --parent " + str(int(c_pid())) + " --start " + str(o.start)
+    line += " --workers " + str(o.workers) + " --batch " + str(o.batch) + " --late " + str(late)
+    line += " --fonts \"" + o.fonts + "\" --corpus \"" + o.corpus + "\""
+    startup = mem.alloc(104)
+    mem.write_u32(startup, 104)
+    info = mem.alloc(24)
+    command = mem.wstr(line)
+    # below normal priority: the machine stays usable
+    ok = int(c_process(usize(0), usize(command), usize(0), usize(0), i32(1), i32(16384), usize(0), usize(0),
+                       usize(startup), usize(info)))
+    if ok == 0:
+        raise ValueError("cannot start a worker")
+    handle = int(mem.read_u64(info))
+    mem.free(startup)
+    mem.free(info)
+    return handle
+
+
+def wait_for(address: int, count: int, handles: list[int], program: str, o: Options, shared: str):
+    """Waits until `count` workers are done. A worker that dies is reported and replaced."""
+    spins = 0
+    while mem.atomic_load(address + _DONE) < count:
+        Sleep(u32(0))
+        spins += 1
+        if spins % 4096 == 0:
+            for w in range(len(handles)):
+                if int(c_wait(i64(handles[w]), i32(0))) == 0:
+                    code = mem.alloc(4)
+                    c_exit_code(i64(handles[w]), usize(code))
+                    print("worker", w, "stopped with exit code", mem.read_u32(code), "- starting another")
+                    mem.free(code)
+                    c_close(i64(handles[w]))
+                    handles[w] = start_worker(program, o, w, shared, 1)
+            Sleep(u32(1))
+
+def master(o: Options, program: str):
+    net = Net(len(CHARSET) + 1, 7)
+    store = net.store
+    params = store.used
+    running = running_floats(net)
+    own = mem.alloc(running * 4)
+    attach_running(net, own)
+    checkpoint: list[int] = [store.p, own, store.m, store.v]
+    sizes: list[int] = [params, running, params, params]
+    weights: list[int] = [store.p, own]
+    weight_sizes: list[int] = [params, running]
+    if o.resume:
+        read_floats(o.out + ".ckpt", checkpoint, sizes)
+        o.start = int(fs.read_text(o.out + ".step").strip())
+
+    shared = "tigr-train-" + str(int(c_pid()))
+    size = _PARAMS + params * 4 + o.workers * (params + running) * 4
+    address = shared_memory(shared, size)
+    mem.copy(address + _PARAMS, store.p, params * 4)
+    mem.free(store.p)
+    store.p = address + _PARAMS
+    checkpoint[0] = store.p
+    weights[0] = store.p
+    for w in range(o.workers):
+        mem.copy(worker_block(address, w, params, running) + params * 4, own, running * 4)
+    mem.atomic_store(address + _STEP, o.start)
+    print("parameters", params, "workers", o.workers, "batch", o.batch * o.workers, "steps", o.steps)
+
+    handles: list[int] = []
+    for w in range(o.workers):
+        handles.append(start_worker(program, o, w, shared, 0))
+    source = Source(o.fonts, corpus_files(o.corpus))
+    held_out = Random(999999)
+    validation = pool_of(source, held_out, 256)
+    wait_for(address, o.workers, handles, program, o, shared)
+
+    b1t = 1.0
+    b2t = 1.0
+    for i in range(o.start):
+        b1t *= 0.9
+        b2t *= 0.999
+    began = time.monotonic()
+    waiting = 0.0
+    updating = 0.0
+    total = 0.0
+    seen = 0
+    for step in range(o.start + 1, o.steps + 1):
+        mem.atomic_store(address + _DONE, 0)
+        mem.atomic_store(address + _STEP, step)
+        t0 = time.monotonic()
+        wait_for(address, o.workers, handles, program, o, shared)
+        t1 = time.monotonic()
+        waiting += t1 - t0
+        mem.fill(store.g, 0, params * 4)
+        share = 1.0 / float(o.workers)
+        for w in range(o.workers):
+            mem.muladd_f32_span(store.g, worker_block(address, w, params, running), params, share)
+            total += float(mem.atomic_load(address + _LOSS + w * 8)) / 1000000.0 * share
+        seen += 1
+        norm = math.sqrt(mem.dot_f32_span(store.g, store.g, params))
+        if norm > 5.0:
+            mem.muladd_f32_span(store.g, store.g, params, 5.0 / norm - 1.0)
+        b1t *= 0.9
+        b2t *= 0.999
+        adamw(net, rate(step, o.steps, o.lr), step, b1t, b2t)
+        updating += time.monotonic() - t1
+
+        if step % o.every == 0 or step == o.steps or step == o.start + 50:
+            mem.fill(own, 0, running * 4)
+            for w in range(o.workers):
+                mem.muladd_f32_span(own, worker_block(address, w, params, running) + params * 4, running, share)
+            score = evaluate(net, validation)
+            write_floats(o.out + ".ckpt", checkpoint, sizes)
+            write_floats(o.out + ".f32", weights, weight_sizes)
+            fs.write_text(o.out + ".step", str(step))
+            elapsed = time.monotonic() - began
+            lines = float((step - o.start) * o.workers * o.batch)
+            spent = waiting + updating
+            done = float(step - o.start)
+            print("  ms per step: workers", waiting * 1000.0 / done, "master", updating * 1000.0 / done)
+            print("step", step, "loss", total / float(seen), "cer", score.cer, "exact", score.exact,
+                  "minutes", elapsed / 60.0, "lines/s", int(lines / spent))
+            total = 0.0
+            seen = 0
+    mem.atomic_store(address + _STOP, 1)
+    mem.atomic_store(address + _STEP, o.steps + 1)
+
+
+def main():
+    o = parse(sys.argv)
+    if o.worker >= 0:
+        worker(o)
+    else:
+        master(o, sys.argv[0])
+
+
+main()

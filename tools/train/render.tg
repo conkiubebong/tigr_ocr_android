@@ -1,0 +1,108 @@
+# Text rendering for training data: the Android fonts, drawn by Windows GDI.
+import mem
+
+
+@extern("C", dll="gdi32.dll", name="AddFontResourceExW")
+def c_add_font(path: usize, flags: i32, reserved: usize) -> i32: pass
+@extern("C", dll="gdi32.dll", name="CreateCompatibleDC")
+def c_create_dc(dc: i64) -> i64: pass
+@extern("C", dll="gdi32.dll", name="CreateDIBSection")
+def c_create_dib(dc: i64, info: usize, usage: i32, bits: usize, section: usize, offset: i32) -> i64: pass
+@extern("C", dll="gdi32.dll", name="SelectObject")
+def c_select(dc: i64, object: i64) -> i64: pass
+@extern("C", dll="gdi32.dll", name="DeleteObject")
+def c_delete(object: i64) -> i32: pass
+@extern("C", dll="gdi32.dll", name="CreateFontW")
+def c_create_font(height: i32, width: i32, escapement: i32, orientation: i32, weight: i32, italic: i32,
+                  underline: i32, strike: i32, charset: i32, out_precision: i32, clip_precision: i32,
+                  quality: i32, pitch: i32, face: usize) -> i64: pass
+@extern("C", dll="gdi32.dll", name="SetTextColor")
+def c_text_color(dc: i64, color: i32) -> i32: pass
+@extern("C", dll="gdi32.dll", name="SetBkColor")
+def c_back_color(dc: i64, color: i32) -> i32: pass
+@extern("C", dll="gdi32.dll", name="TextOutW")
+def c_text_out(dc: i64, x: i32, y: i32, text: usize, length: i32) -> i32: pass
+@extern("C", dll="gdi32.dll", name="GetTextExtentPoint32W")
+def c_extent(dc: i64, text: usize, length: i32, size: usize) -> i32: pass
+@extern("C", dll="gdi32.dll", name="GetGlyphIndicesW")
+def c_glyphs(dc: i64, text: usize, count: i32, indices: usize, flags: i32) -> i32: pass
+@extern("C", dll="gdi32.dll", name="GdiFlush")
+def c_flush() -> i32: pass
+
+WIDTH = 1600
+HEIGHT = 96
+
+
+class Canvas:
+    """A grey drawing surface: white text on black, read back one byte per pixel."""
+
+    def __init__(self):
+        self.dc = int(c_create_dc(i64(0)))
+        info = mem.alloc(48)
+        mem.write_u32(info, 40)  # BITMAPINFOHEADER
+        mem.write_u32(info + 4, WIDTH)
+        mem.write_u32(info + 8, 0x100000000 - HEIGHT)  # negative height: top row first
+        mem.write_u16(info + 12, 1)
+        mem.write_u16(info + 14, 32)
+        out = mem.alloc(8)
+        self.bitmap = int(c_create_dib(i64(self.dc), usize(info), i32(0), usize(out), usize(0), i32(0)))
+        self.bits = mem.read_u64(out)
+        mem.free(out)
+        mem.free(info)
+        if self.bitmap == 0 or self.bits == 0:
+            raise ValueError("cannot create the drawing surface")
+        c_select(i64(self.dc), i64(self.bitmap))
+        c_text_color(i64(self.dc), i32(0x00ffffff))
+        c_back_color(i64(self.dc), i32(0))
+
+    def load(self, path: str) -> None:
+        """Make the fonts of a file available to this process only."""
+        if int(c_add_font(usize(mem.wstr(path)), i32(0x10), usize(0))) == 0:
+            raise ValueError("cannot load font " + path)
+
+    def font(self, face: str, size: int, weight: int, italic: bool) -> int:
+        """A font of `size` pixels per em."""
+        return int(c_create_font(i32(-size), i32(0), i32(0), i32(0), i32(weight), i32(1 if italic else 0),
+                                 i32(0), i32(0), i32(1), i32(0), i32(0), i32(4), i32(0), usize(mem.wstr(face))))
+
+    def release(self, font: int) -> None:
+        c_delete(i64(font))
+
+    def draw(self, font: int, text: str, pad_x: int, pad_y: int) -> tuple[int, int]:
+        """Clear the top-left area and draw `text`; returns the used (width, height)."""
+        c_select(i64(self.dc), i64(font))
+        wide = mem.wstr(text)
+        length = len(text)  # every character of the training set is one UTF-16 unit
+        size = mem.alloc(8)
+        c_extent(i64(self.dc), usize(wide), i32(length), usize(size))
+        width = min(mem.read_u32(size) + 2 * pad_x, WIDTH)
+        height = min(mem.read_u32(size + 4) + 2 * pad_y, HEIGHT)
+        mem.free(size)
+        c_flush()
+        for y in range(height):
+            mem.fill(self.bits + y * WIDTH * 4, 0, width * 4)
+        c_text_out(i64(self.dc), i32(pad_x), i32(pad_y), usize(wide), i32(length))
+        c_flush()
+        return (width, height)
+
+    def supports(self, font: int, text: str) -> bool:
+        """Whether the font has a glyph for every character."""
+        c_select(i64(self.dc), i64(font))
+        length = len(text)
+        out = mem.alloc(length * 2 + 2)
+        c_glyphs(i64(self.dc), usize(mem.wstr(text)), i32(length), usize(out), i32(1))
+        ok = True
+        for i in range(length):
+            if mem.read_u16(out + i * 2) == 65535:
+                ok = False
+        mem.free(out)
+        return ok
+
+    def coverage(self, width: int, height: int) -> bytearray:
+        """The drawn area as one byte of ink coverage per pixel."""
+        out = bytearray(width * height)
+        for y in range(height):
+            at = self.bits + y * WIDTH * 4 + 1  # green of BGRA
+            for x in range(width):
+                out[y * width + x] = u8(mem.read_u8(at + x * 4))
+        return out

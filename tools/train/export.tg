@@ -1,0 +1,473 @@
+# Folds batch norm into the convolutions, quantises each output channel, Huffman
+# codes the result and writes it as Tigr source (tigr_ocr_android/weights.tg),
+# with the integer network's shifts computed from the activations.
+#
+#   export.exe --fonts DIR --corpus LIST --model work/model.f32 [--bits 7] [--report]
+import fs
+import mem
+import math
+import sys
+from data import Source, Random, Sample
+from model import Net
+from ops import Conv, Norm, Tensor, relu, add_into, fold_height
+from common import corpus_files, pool_of, load_batch, evaluate, read_floats, Score
+from tigr_ocr_android.charset import CHARSET
+
+
+class Plan:
+    """One layer of the runtime, in the runtime's weight order."""
+
+    def __init__(self, conv: Conv, norm_index: int):
+        self.conv = conv
+        self.norm_index = norm_index
+        self.weight: list[float] = []
+        self.bias: list[float] = []
+
+
+def layers(net: Net) -> list[Plan]:
+    """The convolutions in network order, with the index of each one's norm (-1: none)."""
+    out: list[Plan] = [Plan(net.stem, 0)]
+    at = 1
+    for block in [net.block2, net.block3, net.block4]:
+        out.append(Plan(block.depth, at))
+        out.append(Plan(block.point, at + 1))
+        at += 2
+    out.append(Plan(net.collapse, at))
+    at += 1
+    for step in net.seq:
+        out.append(Plan(step.depth, at))
+        out.append(Plan(step.point, at + 1))
+        at += 2
+    out.append(Plan(net.head, -1))
+    return out
+
+
+def source_index(conv: Conv, k: int, collapse: bool) -> int:
+    """Where runtime weight `k` lives in the trainer's [output][input][tap] order."""
+    taps = conv.kh * conv.kw
+    outputs = conv.outputs
+    if collapse:  # runtime [output][row][channel], trainer [output][channel * 4 + row]
+        o = k // conv.inputs
+        rest = k % conv.inputs
+        return o * conv.inputs + (rest % 64) * 4 + rest // 64
+    if taps > 1:  # stem and depthwise: runtime [tap][output]
+        return (k % outputs) * taps + k // outputs
+    return k
+
+
+def channel_of(k: int, outputs: int, tapped: bool, total: int) -> int:
+    return k % outputs if tapped else k // (total // outputs)
+
+
+def fold(net: Net, plans: list[Plan]):
+    """Weights and biases with the batch norm folded in."""
+    norms = net.norms()
+    for n in range(len(plans)):
+        plan = plans[n]
+        conv = plan.conv
+        count = conv.outputs * conv.per_group * conv.kh * conv.kw
+        factor: list[float] = [1.0] * conv.outputs
+        bias: list[float] = [0.0] * conv.outputs
+        if plan.norm_index >= 0:
+            norm = norms[plan.norm_index]
+            for o in range(conv.outputs):
+                mean = mem.read_f32(norm.running + o * 4)
+                variance = mem.read_f32(norm.running + (norm.channels + o) * 4)
+                factor[o] = mem.read_f32(net.store.p + (norm.gamma + o) * 4) / math.sqrt(variance + 0.00001)
+                bias[o] = mem.read_f32(net.store.p + (norm.beta + o) * 4) - mean * factor[o]
+        else:
+            for o in range(conv.outputs):
+                bias[o] = mem.read_f32(net.store.p + (conv.bias + o) * 4)
+        weight: list[float] = [0.0] * count
+        for k in range(count):
+            at = source_index(conv, k, n == 7)
+            o = at // (count // conv.outputs)
+            weight[k] = mem.read_f32(net.store.p + (conv.weight + at) * 4) * factor[o]
+        plan.weight = weight
+        plan.bias = bias
+
+
+class Packed:
+    """One tensor quantised: codes in -top..top per channel, biases in 16 bits."""
+
+    def __init__(self):
+        self.tapped = False
+        self.channels = 0
+        self.weight_top = 0.0
+        self.bias_top = 0.0
+        self.ratios: list[int] = []
+        self.codes: list[int] = []
+        self.biases: list[int] = []
+
+
+def _round(x: float) -> int:
+    if x < 0.0:
+        return -int(0.5 - x)
+    return int(x + 0.5)
+
+
+def pack(plan: Plan, bits: int) -> Packed:
+    out = Packed()
+    conv = plan.conv
+    count = len(plan.weight)
+    out.tapped = conv.kh * conv.kw > 1
+    out.channels = conv.outputs
+    top = (1 << (bits - 1)) - 1
+    biggest: list[float] = [0.0] * conv.outputs
+    for k in range(count):
+        o = channel_of(k, conv.outputs, out.tapped, count)
+        biggest[o] = max(biggest[o], abs(plan.weight[k]))
+    for o in range(conv.outputs):
+        out.weight_top = max(out.weight_top, biggest[o])
+        out.bias_top = max(out.bias_top, abs(plan.bias[o]))
+    out.weight_top = max(out.weight_top, 0.000000001)
+    out.bias_top = max(out.bias_top, 0.000000001)
+    for o in range(conv.outputs):
+        out.ratios.append(max(_round(biggest[o] / out.weight_top * 65535.0), 1))
+        out.biases.append(_round(plan.bias[o] / out.bias_top * 32767.0))
+    for k in range(count):
+        o = channel_of(k, conv.outputs, out.tapped, count)
+        step = out.weight_top * float(out.ratios[o]) / 65535.0 / float(top)
+        out.codes.append(min(max(_round(plan.weight[k] / step), -top), top))
+    return out
+
+
+def unpacked(packed: Packed, bits: int) -> tuple[list[float], list[float]]:
+    """The values the runtime will rebuild from `packed`."""
+    top = (1 << (bits - 1)) - 1
+    count = len(packed.codes)
+    weight: list[float] = []
+    for k in range(count):
+        o = channel_of(k, packed.channels, packed.tapped, count)
+        step = packed.weight_top * float(packed.ratios[o]) / 65535.0 / float(top)
+        weight.append(float(packed.codes[k]) * step)
+    bias: list[float] = []
+    for o in range(packed.channels):
+        bias.append(float(packed.biases[o]) / 32767.0 * packed.bias_top)
+    return (weight, bias)
+
+
+def install(net: Net, plans: list[Plan], packs: list[Packed], bits: int):
+    """Puts quantised folded weights into the float network, to measure what is lost."""
+    norms = net.norms()
+    for n in range(len(plans)):
+        plan = plans[n]
+        conv = plan.conv
+        weight, bias = unpacked(packs[n], bits)
+        for k in range(len(weight)):
+            mem.write_f32(net.store.p + (conv.weight + source_index(conv, k, n == 7)) * 4, weight[k])
+        for o in range(conv.outputs):
+            if plan.norm_index >= 0:
+                norm = norms[plan.norm_index]
+                mem.write_f32(norm.running + o * 4, 0.0)
+                mem.write_f32(norm.running + (norm.channels + o) * 4, 0.99999)
+                mem.write_f32(net.store.p + (norm.gamma + o) * 4, 1.0)
+                mem.write_f32(net.store.p + (norm.beta + o) * 4, bias[o])
+            else:
+                mem.write_f32(net.store.p + (conv.bias + o) * 4, bias[o])
+
+
+def _peak(x: Tensor, positive: bool, so_far: float) -> float:
+    top = so_far
+    for i in range(x.count()):
+        v = mem.read_f32(x.data + i * 4)
+        if v > top:
+            top = v
+        elif not positive and -v > top:
+            top = -v
+    return top
+
+
+def peaks(net: Net, lines: list[Sample]) -> list[float]:
+    """The largest activation after each layer, as the integer network would hold it:
+    only positive values where a ReLU follows."""
+    top: list[float] = [0.0] * 14
+    at = 0
+    while at < len(lines):
+        batch: list[Sample] = []
+        for i in range(at, min(at + 8, len(lines))):
+            batch.append(lines[i])
+        at += 8
+        x = load_batch(net, batch)
+        a = net.arena
+        ones = net.ones
+        y = net.stem_norm.forward(a, net.stem.forward(a, x, ones), ones, False)
+        top[0] = _peak(y, True, top[0])
+        relu(y)
+        k = 1
+        for block in [net.block2, net.block3, net.block4]:
+            y = block.depth_norm.forward(a, block.depth.forward(a, y, ones), ones, False)
+            top[k] = _peak(y, False, top[k])
+            y = block.point_norm.forward(a, block.point.forward(a, y, ones), ones, False)
+            top[k + 1] = _peak(y, True, top[k + 1])
+            relu(y)
+            k += 2
+        y = net.collapse_norm.forward(a, net.collapse.forward(a, fold_height(a, y), ones), ones, False)
+        top[7] = _peak(y, True, top[7])
+        relu(y)
+        k = 8
+        for step in net.seq:
+            z = step.depth_norm.forward(a, step.depth.forward(a, y, ones), ones, False)
+            top[k] = _peak(z, False, top[k])
+            z = step.point_norm.forward(a, step.point.forward(a, z, ones), ones, False)
+            add_into(z, y)
+            top[k + 1] = _peak(z, True, top[k + 1])
+            relu(z)
+            y = z
+            k += 2
+    return top
+
+
+def shifts_for(packs: list[Packed], bits: int, top: list[float]) -> list[int]:
+    """Right shift after each layer so the largest activation, with a quarter to
+    spare, fits an i16. Follows the runtime's own scale arithmetic."""
+    out: list[int] = []
+    current = 1.0 / 255.0
+    for k in range(14):
+        weight, bias = unpacked(packs[k], bits)
+        biggest = 0.0
+        for w in weight:
+            biggest = max(biggest, abs(w))
+        unit = biggest / 4140.0 * current
+        need = top[k] * 1.25 / unit
+        shift = 0
+        while need > 32767.0 and shift < 30:
+            need /= 2.0
+            shift += 1
+        out.append(shift)
+        current = unit * float(1 << shift)
+    return out
+
+
+def code_lengths(counts: list[int]) -> list[int]:
+    """Huffman code lengths, none above 15."""
+    work: list[int] = []
+    for c in counts:
+        work.append(c)
+    while True:
+        symbols = len(work)
+        weight: list[int] = []
+        parent: list[int] = []
+        live: list[int] = []
+        for s in range(symbols):
+            weight.append(work[s])
+            parent.append(-1)
+            if work[s] > 0:
+                live.append(s)
+        while len(live) > 1:
+            first = 0
+            second = 1
+            if weight[live[second]] < weight[live[first]]:
+                first = 1
+                second = 0
+            for i in range(2, len(live)):
+                if weight[live[i]] < weight[live[first]]:
+                    second = first
+                    first = i
+                elif weight[live[i]] < weight[live[second]]:
+                    second = i
+            node = len(weight)
+            weight.append(weight[live[first]] + weight[live[second]])
+            parent.append(-1)
+            parent[live[first]] = node
+            parent[live[second]] = node
+            keep: list[int] = []
+            for i in range(len(live)):
+                if i != first and i != second:
+                    keep.append(live[i])
+            keep.append(node)
+            live = keep
+        lengths: list[int] = [0] * symbols
+        longest = 0
+        for s in range(symbols):
+            node = s
+            while parent[node] >= 0:
+                node = parent[node]
+                lengths[s] += 1
+            longest = max(longest, lengths[s])
+        if longest <= 15:
+            return lengths
+        for s in range(symbols):
+            if work[s] > 0:
+                work[s] = work[s] // 2 + 1
+
+
+class Bits:
+    """Most significant bit first, packed 13 bits into two printable characters."""
+
+    def __init__(self):
+        self.value = 0
+        self.count = 0
+        self.parts: list[str] = []
+        self.alphabet: list[str] = []
+        for c in range(35, 127):
+            if c != 92:
+                self.alphabet.append(chr(c))
+
+    def put(self, value: int, width: int):
+        self.value = (self.value << width) | value
+        self.count += width
+        while self.count >= 13:
+            code = self.value >> (self.count - 13)
+            self.parts.append(self.alphabet[code // 91] + self.alphabet[code % 91])
+            self.count -= 13
+            self.value &= (1 << self.count) - 1
+
+    def text(self) -> str:
+        if self.count > 0:
+            self.put(0, 13 - self.count)
+        return "".join(self.parts)
+
+
+def encode(packs: list[Packed], bits: int) -> tuple[str, list[int]]:
+    top = (1 << (bits - 1)) - 1
+    symbols = 2 * top + 1
+    counts: list[int] = [0] * symbols
+    for packed in packs:
+        for code in packed.codes:
+            counts[code + top] += 1
+    lengths = code_lengths(counts)
+    # canonical codes: by length, then by symbol
+    codes: list[int] = [0] * symbols
+    code = 0
+    for length in range(1, 16):
+        code <<= 1
+        for s in range(symbols):
+            if lengths[s] == length:
+                codes[s] = code
+                code += 1
+    stream = Bits()
+    for packed in packs:
+        for r in packed.ratios:
+            stream.put(r, 16)
+        for c in packed.codes:
+            stream.put(codes[c + top], lengths[c + top])
+        for b in packed.biases:
+            stream.put(b + 32768, 16)
+    return (stream.text(), lengths)
+
+
+def _literal(text: str) -> str:
+    return "\"" + text.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+
+def _ints(values: list[int]) -> str:
+    parts: list[str] = []
+    for v in values:
+        parts.append(str(v))
+    return "[" + ", ".join(parts) + "]"
+
+
+def _floats(values: list[float]) -> str:
+    parts: list[str] = []
+    for v in values:
+        parts.append(str(v))
+    return "[" + ", ".join(parts) + "]"
+
+
+def source_text(packs: list[Packed], bits: int, shifts: list[int]) -> str:
+    text, lengths = encode(packs, bits)
+    sizes: list[int] = []
+    channels: list[int] = []
+    tapped: list[int] = []
+    weight_tops: list[float] = []
+    bias_tops: list[float] = []
+    for packed in packs:
+        sizes.append(len(packed.codes))
+        channels.append(packed.channels)
+        tapped.append(1 if packed.tapped else 0)
+        weight_tops.append(packed.weight_top)
+        bias_tops.append(packed.bias_top)
+    lines: list[str] = ["\"\"\"Generated by tools/train/export.tg. Do not edit.\"\"\"",
+                        "",
+                        "SHIFTS: list[int] = " + _ints(shifts),
+                        "_BITS = " + str(bits),
+                        "_SIZES: list[int] = " + _ints(sizes),
+                        "_CHANNELS: list[int] = " + _ints(channels),
+                        "_TAPPED: list[int] = " + _ints(tapped),
+                        "_WEIGHT_TOPS: list[float] = " + _floats(weight_tops),
+                        "_BIAS_TOPS: list[float] = " + _floats(bias_tops),
+                        "_LENGTHS: list[int] = " + _ints(lengths)]
+    parts = 0
+    at = 0
+    while at < len(text):
+        lines.append("_P" + str(parts) + ": str = " + _literal(text[at:min(at + 8000, len(text))]))
+        at += 8000
+        parts += 1
+    names: list[str] = []
+    for i in range(parts):
+        names.append("_P" + str(i))
+    body = fs.read_text("tools/train/weights_decoder.tg.in")
+    lines.append(body.replace("__PARTS__", ", ".join(names)))
+    return "\n".join(lines)
+
+
+def main():
+    fonts = ""
+    corpus = ""
+    model = "work/model.f32"
+    out = "tigr_ocr_android/weights.tg"
+    bits = 7
+    report = False
+    i = 1
+    args = sys.argv
+    while i < len(args):
+        if args[i] == "--report":
+            report = True
+            i += 1
+            continue
+        if args[i] == "--fonts":
+            fonts = args[i + 1]
+        elif args[i] == "--corpus":
+            corpus = args[i + 1]
+        elif args[i] == "--model":
+            model = args[i + 1]
+        elif args[i] == "--out":
+            out = args[i + 1]
+        elif args[i] == "--bits":
+            bits = int(args[i + 1])
+        else:
+            raise ValueError("unknown option " + args[i])
+        i += 2
+
+    net = Net(len(CHARSET) + 1, 7)
+    running = 0
+    for norm in net.norms():
+        running += norm.channels * 2
+    block = mem.alloc(running * 4)
+    addresses: list[int] = [net.store.p, block]
+    counts: list[int] = [net.store.used, running]
+    read_floats(model, addresses, counts)
+    at = block
+    for norm in net.norms():
+        norm.running = at
+        at += norm.channels * 8
+
+    source = Source(fonts, corpus_files(corpus))
+    calibration = pool_of(source, Random(424242), 128)
+    plans = layers(net)
+    fold(net, plans)
+    if report:
+        lines = pool_of(source, Random(31337), 1000)
+        score = evaluate(net, lines)
+        print("float    cer", score.cer, "exact", score.exact)
+        for b in [8, 7, 6, 5]:
+            packs: list[Packed] = []
+            for plan in plans:
+                packs.append(pack(plan, b))
+            install(net, plans, packs, b)
+            score = evaluate(net, lines)
+            size = len(source_text(packs, b, shifts_for(packs, b, peaks(net, calibration))))
+            print(b, "bits cer", score.cer, "exact", score.exact, "source bytes", size)
+        return
+    packs2: list[Packed] = []
+    for plan in plans:
+        packs2.append(pack(plan, bits))
+    install(net, plans, packs2, bits)
+    shifts = shifts_for(packs2, bits, peaks(net, calibration))
+    text = source_text(packs2, bits, shifts)
+    fs.write_text(out, text)
+    print("wrote", out, len(text), "bytes, shifts", _ints(shifts))
+
+
+main()

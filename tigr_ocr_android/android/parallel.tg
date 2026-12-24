@@ -1,0 +1,158 @@
+"""Read a screen on several cores: one forked process per share of the lines.
+
+DaoMai on Android has no threads, but `fork` shares the loaded model and the
+screen for free. Workers take line numbers from a pipe, longest first, so a slow
+core takes fewer lines. Each writes its texts into a shared mapping.
+"""
+import mem
+
+from tigr_ocr_android import Reader, TextLine
+from tigr_ocr_android.net import Reading
+from tigr_ocr_android.lines import Box, find_lines, signature
+from tigr_ocr_android.words import split_words
+
+_SLOT = 2048  # bytes per line: count, confidence, then up to 254 code points and their columns
+_MOST = 254
+
+
+@extern("C", dll="libc.so", name="fork")
+def c_fork() -> i32: pass
+@extern("C", dll="libc.so", name="_exit")
+def c_exit(status: i32) -> None: pass
+@extern("C", dll="libc.so", name="waitpid")
+def c_waitpid(pid: i32, status: usize, options: i32) -> i32: pass
+@extern("C", dll="libc.so", name="mmap")
+def c_mmap(address: usize, length: usize, protection: i32, flags: i32, descriptor: i32, offset: usize) -> usize: pass
+@extern("C", dll="libc.so", name="munmap")
+def c_munmap(address: usize, length: usize) -> i32: pass
+@extern("C", dll="libc.so", name="sysconf")
+def c_sysconf(name: i32) -> i32: pass
+@extern("C", dll="libc.so", name="pipe")
+def c_pipe(ends: usize) -> i32: pass
+@extern("C", dll="libc.so", name="read")
+def c_read(descriptor: i32, buffer: usize, count: usize) -> i32: pass
+@extern("C", dll="libc.so", name="write")
+def c_write(descriptor: i32, buffer: usize, count: usize) -> i32: pass
+@extern("C", dll="libc.so", name="close")
+def c_close(descriptor: i32) -> i32: pass
+
+
+def cores() -> int:
+    return max(int(c_sysconf(i32(97))), 1)  # _SC_NPROCESSORS_ONLN on bionic
+
+
+def _queue(boxes: list[Box], scratch: int) -> int:
+    """A pipe holding every line number, longest first. Returns the read end."""
+    keys: list[int] = []
+    for i, box in enumerate(boxes):
+        cost = box.width() * 32 // max(box.height(), 1) + 8
+        keys.append(cost * 100000 + i)
+    keys.sort()
+    keys.reverse()
+    if int(c_pipe(usize(scratch))) != 0:
+        raise OSError("cannot make a pipe")
+    ends = mem.read_u64(scratch)
+    for key in keys:
+        mem.write_u32(scratch + 8, key % 100000)
+        c_write(i32(ends >> 32), usize(scratch + 8), usize(4))
+    c_close(i32(ends >> 32))
+    return ends & 0xffffffff
+
+
+def _work(reader: Reader, grey: bytearray, width: int, height: int, boxes: list[Box], queue: int,
+          scratch: int, shared: int) -> None:
+    """Read lines until the queue is empty. Each process has its own copy of `scratch`."""
+    while int(c_read(i32(queue), usize(scratch + 16), usize(4))) == 4:
+        i = mem.read_u32(scratch + 16)
+        line = reader.read_box(grey, width, height, boxes[i])
+        columns = reader.cache[signature(grey, width, height, boxes[i])].columns
+        slot = shared + i * _SLOT
+        count = 0
+        for ch in line.text:
+            if count == _MOST:
+                break
+            mem.write_u32(slot + 8 + count * 4, ord(ch))
+            mem.write_u32(slot + 8 + (_MOST + count) * 4, columns[count])
+            count += 1
+        mem.write_u32(slot + 4, int(line.confidence * 1000000.0))
+        mem.write_u32(slot, count)
+
+
+def read_boxes(reader: Reader, grey: bytearray, width: int, height: int, boxes: list[Box],
+               workers: int = 0) -> list[TextLine]:
+    """One `TextLine` per box, in the order of `boxes`. `workers` 0 means one per core, up to eight.
+
+    Lines already in the reader's cache cost nothing; only the rest are shared out.
+    """
+    keys: list[str] = []
+    fresh: list[Box] = []
+    wanted: list[str] = []
+    for box in boxes:
+        key = signature(grey, width, height, box)
+        keys.append(key)
+        if key not in reader.cache:
+            fresh.append(box)
+            wanted.append(key)
+    read = _fork_read(reader, grey, width, height, fresh, workers)
+    known: dict[str, Reading] = {}
+    for i in range(len(wanted)):
+        known[wanted[i]] = read[i]
+    out: list[TextLine] = []
+    for i in range(len(boxes)):
+        reading = known[keys[i]] if keys[i] in known else reader.cache[keys[i]]
+        words = split_words(grey, width, boxes[i], reading.text, reading.columns)
+        out.append(TextLine(reading.text, boxes[i], reading.confidence, words))
+    for i in range(len(wanted)):
+        reader.remember(wanted[i], read[i].text, read[i].confidence, read[i].columns)
+    return out
+
+def _fork_read(reader: Reader, grey: bytearray, width: int, height: int, boxes: list[Box],
+               workers: int) -> list[Reading]:
+    out: list[Reading] = []
+    if len(boxes) == 0:
+        return out
+    count = workers if workers > 0 else min(cores(), 8)
+    count = max(min(count, len(boxes)), 1)
+    size = len(boxes) * _SLOT
+    # PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS
+    shared = int(c_mmap(usize(0), usize(size), i32(3), i32(33), i32(-1), usize(0)))
+    if shared == -1:
+        raise OSError("out of memory")
+    # PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS
+    scratch = int(c_mmap(usize(0), usize(4096), i32(3), i32(34), i32(-1), usize(0)))
+    if scratch == -1:
+        raise OSError("out of memory")
+    queue = _queue(boxes, scratch)
+    children: list[int] = []
+    for w in range(1, count):
+        pid = int(c_fork())
+        if pid == 0:
+            _work(reader, grey, width, height, boxes, queue, scratch, shared)
+            c_exit(i32(0))
+        if pid > 0:
+            children.append(pid)
+    _work(reader, grey, width, height, boxes, queue, scratch, shared)
+    for pid in children:
+        c_waitpid(i32(pid), usize(0), i32(0))
+    c_close(i32(queue))
+    c_munmap(usize(scratch), usize(4096))
+    for i in range(len(boxes)):
+        slot = shared + i * _SLOT
+        parts: list[str] = []
+        columns: list[int] = []
+        for k in range(mem.read_u32(slot)):
+            parts.append(chr(mem.read_u32(slot + 8 + k * 4)))
+            columns.append(mem.read_u32(slot + 8 + (_MOST + k) * 4))
+        out.append(Reading("".join(parts), float(mem.read_u32(slot + 4)) / 1000000.0, columns))
+    c_munmap(usize(shared), usize(size))
+    return out
+
+
+def read_screen(reader: Reader, grey: bytearray, width: int, height: int, min_confidence: float = 0.6,
+                workers: int = 0) -> list[TextLine]:
+    """Every text line of the screen, top to bottom."""
+    out: list[TextLine] = []
+    for line in read_boxes(reader, grey, width, height, find_lines(grey, width, height), workers):
+        if line.text != "" and line.confidence >= min_confidence:
+            out.append(line)
+    return out

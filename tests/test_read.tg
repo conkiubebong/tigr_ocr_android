@@ -1,0 +1,55 @@
+"""Recognition of the rendered screens in tests/fixtures."""
+import fs
+
+from tigr_ocr_android import Reader, TextLine
+
+
+def load(path: str, reader: Reader) -> list[TextLine]:
+    data: list[int] = fs.read_bytes(path)
+    end = 0
+    while data[end] != 10:
+        end += 1
+    header: list[str] = []
+    for i in range(end):
+        header.append(chr(data[i]))
+    size = "".join(header).split(" ")
+    width = int(size[0])
+    height = int(size[1])
+    grey = bytearray(width * height)
+    for i in range(width * height):
+        grey[i] = u8(data[end + 1 + i])
+    return reader.read(grey, width, height)
+
+
+def main():
+    reader = Reader()
+    expected = fs.read_text("tests/fixtures/expected.txt").split("\n")
+    wrong = 0
+    total = 0
+    for name in ["light", "dark"]:
+        got: list[str] = []
+        for line in load("tests/fixtures/" + name + ".grey", reader):
+            got.append(line.text)
+        want: list[str] = []
+        for row in expected:
+            if row.startswith(name + " "):
+                want.append(row[len(name) + 1:])
+        if len(got) != len(want):
+            print(name, "expected", len(want), "lines, read", len(got))
+            raise AssertionError("line count")
+        for i in range(len(want)):
+            total += 1
+            if got[i] != want[i]:
+                wrong += 1
+                print(name, "expected:", want[i], "read:", got[i])
+    filled = len(reader.cache)
+    again = load("tests/fixtures/light.grey", reader)
+    if len(reader.cache) != filled or len(again) != 4 or again[0].text != "Settings":
+        raise AssertionError("an unchanged screen must come from the cache")
+    print("read", total - wrong, "of", total, "lines exactly")
+    if wrong > 1:
+        raise AssertionError("too many misread lines")
+    print("read tests passed")
+
+
+main()

@@ -1,0 +1,8 @@
+light Settings
+light Network & internet
+light Battery 85%
+light Version 2.4.1
+dark Cài đặt
+dark Đăng nhập tài khoản
+dark Giỏ hàng: 120.000đ
+dark Tìm kiếm

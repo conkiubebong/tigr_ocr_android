@@ -1,0 +1,69 @@
+# Word positions against truth: lines are composed word by word with the Android
+# fonts, so where each word was drawn is known to the pixel.
+#
+#   words_accuracy.exe FONTS_DIR
+import sys
+from render import Canvas
+from tigr_ocr_android import Reader
+from tigr_ocr_android.search import locate
+
+WIDE = 1080
+HIGH = 120
+
+_LINES: list[str] = ["Cài đặt màn hình và âm thanh", "Mạng di động Wi-Fi Bluetooth", "Add a language to your phone",
+                     "Đăng nhập bằng mật khẩu", "Tap to see battery usage 100%", "Thanh toán đơn hàng 250.000đ",
+                     "Privacy Security Location Accounts", "Xóa dữ liệu ứng dụng này"]
+
+
+def main():
+    canvas = Canvas()
+    canvas.load(sys.argv[1] + "/Roboto-Regular.ttf")
+    reader = Reader()
+    words = 0
+    found = 0
+    error = 0
+    worst = 0
+    sizes: list[int] = [28, 40, 54]
+    for size in sizes:
+        font = canvas.font("Roboto", size, 400, False)
+        for text in _LINES:
+            page = bytearray(WIDE * HIGH)
+            for i in range(len(page)):
+                page[i] = u8(250)
+            lefts: list[int] = []
+            rights: list[int] = []
+            parts: list[str] = text.split(" ")
+            pen = 40
+            for part in parts:
+                width, height = canvas.draw(font, part, 0, 30)
+                ink = canvas.coverage(width, height)
+                first = width
+                last = 0
+                for y in range(min(height, HIGH)):
+                    for x in range(width):
+                        v = int(ink[y * width + x])
+                        if v > 0 and pen + x < WIDE:
+                            page[y * WIDE + pen + x] = u8(250 - v * 220 // 255)
+                            if v > 80:
+                                first = min(first, x)
+                                last = max(last, x + 1)
+                lefts.append(pen + first)
+                rights.append(pen + last)
+                pen += width + size // 4
+            if pen >= WIDE:
+                continue
+            lines = reader.read(page, WIDE, HIGH)
+            for k in range(len(parts)):
+                words += 1
+                matches = locate(lines, parts[k])
+                nearest = 100000
+                for m in matches:
+                    nearest = min(nearest, max(abs(m.left - lefts[k]), abs(m.right - rights[k])))
+                if nearest <= size // 2:
+                    found += 1
+                    error += nearest
+                    worst = max(worst, nearest)
+    print("words", words, "located", found, "mean edge error px", float(error) / float(max(found, 1)), "worst", worst)
+
+
+main()

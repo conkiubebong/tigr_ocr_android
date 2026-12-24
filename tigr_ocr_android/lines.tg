@@ -1,0 +1,386 @@
+"""Find text lines in a rendered screen and cut them for the recogniser.
+
+Grey images are `bytearray`, one byte per pixel, row after row.
+"""
+
+EDGE = 22
+_RULE = 160  # a longer run of edge pixels is a separator or an underline, not a letter
+
+
+class Box:
+    def __init__(self, left: int, top: int, right: int, bottom: int):
+        """`right` and `bottom` are exclusive."""
+        self.left = left
+        self.top = top
+        self.right = right
+        self.bottom = bottom
+
+    def width(self) -> int:
+        return self.right - self.left
+
+    def height(self) -> int:
+        return self.bottom - self.top
+
+    def add(self, other: "Box") -> None:
+        self.left = min(self.left, other.left)
+        self.top = min(self.top, other.top)
+        self.right = max(self.right, other.right)
+        self.bottom = max(self.bottom, other.bottom)
+
+
+def grey_from_pixels(data: bytearray, width: int, height: int, channels: int) -> bytearray:
+    """Luma of RGB (3) or RGBA (4) pixels; 1 channel is returned as it is."""
+    if channels == 1:
+        return data
+    out = bytearray(width * height)
+    at = 0
+    for i in range(width * height):
+        out[i] = u8((int(data[at]) * 77 + int(data[at + 1]) * 150 + int(data[at + 2]) * 29) >> 8)
+        at += channels
+    return out
+
+
+def _root(parent: list[int], i: int) -> int:
+    while parent[i] != i:
+        parent[i] = parent[parent[i]]
+        i = parent[i]
+    return i
+
+
+def components(grey: bytearray, width: int, height: int) -> list[Box]:
+    """8-connected groups of edge pixels (a step of more than EDGE to the left or upper neighbour)."""
+    parent: list[int] = []
+    left: list[int] = []
+    top: list[int] = []
+    right: list[int] = []
+    bottom: list[int] = []
+    above_x0: list[int] = []
+    above_x1: list[int] = []
+    above_id: list[int] = []
+    for y in range(1, height):
+        here_x0: list[int] = []
+        here_x1: list[int] = []
+        here_id: list[int] = []
+        row = y * width
+        previous = int(grey[row])
+        start = -1
+        at = 0
+        x = 1
+        while x <= width:
+            edge = False
+            if x < width:
+                value = int(grey[row + x])
+                d = value - previous
+                previous = value
+                if d > EDGE or d < -EDGE:
+                    edge = True
+                else:
+                    d = value - int(grey[row - width + x])
+                    edge = d > EDGE or d < -EDGE
+            if edge:
+                if start < 0:
+                    start = x
+            elif start >= 0 and x - start > _RULE:
+                start = -1
+            elif start >= 0:
+                label = -1
+                # runs of the row above that touch [start-1, x]
+                while at < len(above_x1) and above_x1[at] < start:
+                    at += 1
+                k = at
+                while k < len(above_x0) and above_x0[k] <= x:
+                    other = _root(parent, above_id[k])
+                    if label < 0:
+                        label = other
+                    elif other != label:
+                        parent[other] = label
+                        left[label] = min(left[label], left[other])
+                        top[label] = min(top[label], top[other])
+                        right[label] = max(right[label], right[other])
+                        bottom[label] = max(bottom[label], bottom[other])
+                    k += 1
+                if label < 0:
+                    label = len(parent)
+                    parent.append(label)
+                    left.append(start)
+                    top.append(y)
+                    right.append(x)
+                    bottom.append(y + 1)
+                else:
+                    left[label] = min(left[label], start)
+                    right[label] = max(right[label], x)
+                    bottom[label] = y + 1
+                here_x0.append(start)
+                here_x1.append(x)
+                here_id.append(label)
+                start = -1
+            x += 1
+        above_x0 = here_x0
+        above_x1 = here_x1
+        above_id = here_id
+
+    out: list[Box] = []
+    for i in range(len(parent)):
+        if parent[i] == i:
+            out.append(Box(left[i], top[i], right[i], bottom[i]))
+    return out
+
+
+def _is_glyph(box: Box) -> bool:
+    w = box.width()
+    h = box.height()
+    if h > 150 or w > 420:
+        return False  # pictures, panels, outlines of buttons
+    if h <= 3 and w > 40:
+        return False  # rules and separators
+    if w <= 3 and h > 40:
+        return False
+    return w * h >= 4
+
+
+def _by_left(boxes: list[Box]) -> list[Box]:
+    keys: list[int] = []
+    for i, box in enumerate(boxes):
+        keys.append(box.left * 1000000 + i)
+    keys.sort()
+    out: list[Box] = []
+    for key in keys:
+        out.append(boxes[key % 1000000])
+    return out
+
+
+def _level(boxes: list[Box], i: int) -> bool:
+    """Whether box `i` stands beside a bigger glyph of its own line: punctuation, not a tone mark."""
+    mark = boxes[i]
+    j = max(i - 12, 0)
+    while j < len(boxes) and boxes[j].left <= mark.right + 40:
+        other = boxes[j]
+        if j != i and other.height() > mark.height() * 2:
+            beside = max(mark.left - other.right, other.left - mark.right)
+            shared = min(mark.bottom, other.bottom) - max(mark.top, other.top)
+            if beside >= 0 and beside <= other.height() // 2 and shared * 2 >= mark.height():
+                return True
+        j += 1
+    return False
+
+
+def _join_marks(boxes: list[Box]) -> list[Box]:
+    """Give dots and tone marks to the letter under or over them. `boxes` is sorted by left."""
+    merged: list[bool] = [False] * len(boxes)
+    for i in range(len(boxes)):
+        mark = boxes[i]
+        mh = mark.height()
+        if _level(boxes, i):
+            continue
+        j = max(i - 12, 0)
+        best = -1
+        nearest = 1000000
+        while j < len(boxes) and boxes[j].left < mark.right:
+            other = boxes[j]
+            if j != i and not merged[j] and other.height() > mh * 2:
+                overlap = min(mark.right, other.right) - max(mark.left, other.left)
+                gap = max(other.top - mark.bottom, mark.top - other.bottom)
+                if overlap * 2 >= mark.width() and gap <= other.height() * 2 // 5 and gap < nearest:
+                    nearest = gap
+                    best = j
+            j += 1
+        if best >= 0:
+            boxes[best].add(mark)
+            merged[i] = True
+    out: list[Box] = []
+    for i in range(len(boxes)):
+        if not merged[i]:
+            out.append(boxes[i])
+    return out
+
+
+def _chain(boxes: list[Box]) -> list[Box]:
+    """Join glyphs that share a baseline band and are at most a word space apart."""
+    done: list[Box] = []
+    open_: list[Box] = []
+    for box in boxes:
+        best = -1
+        nearest = 1000000
+        keep: list[Box] = []
+        for line in open_:
+            if box.left - line.right > 120:
+                done.append(line)
+                continue
+            keep.append(line)
+            overlap = min(line.bottom, box.bottom) - max(line.top, box.top)
+            small = min(line.height(), box.height())
+            big = max(line.height(), box.height())
+            gap = box.left - line.right
+            # punctuation and dashes are tiny: they only need to lie inside the band
+            if overlap * 2 >= small and gap <= max(big * 7 // 10, 6) and gap < nearest:
+                if big <= small * 3 or small * 5 <= big * 2:
+                    nearest = gap
+                    best = len(keep) - 1
+        open_ = keep
+        if best >= 0:
+            open_[best].add(box)
+        else:
+            open_.append(Box(box.left, box.top, box.right, box.bottom))
+    for line in open_:
+        done.append(line)
+    return done
+
+
+def _drop_icons(boxes: list[Box]) -> list[Box]:
+    """Remove outlines that hold something with a wide margin: icon tiles and buttons.
+
+    The counter of a large letter sits only a stroke width inside it; a symbol in
+    a tile sits much deeper. A square tile goes with its symbol, a wide button
+    keeps its label.
+    """
+    drop: list[bool] = [False] * len(boxes)
+    for i in range(len(boxes)):
+        outer = boxes[i]
+        if outer.height() < 36 or outer.width() < 36:
+            continue
+        inset = max(outer.height() // 6, 9)
+        square = outer.width() * 3 <= outer.height() * 4
+        for j in range(len(boxes)):
+            inner = boxes[j]
+            if (inner.left >= outer.left + inset and inner.right <= outer.right - inset
+                    and inner.top >= outer.top + inset and inner.bottom <= outer.bottom - inset):
+                drop[i] = True
+                if square:
+                    drop[j] = True
+    out: list[Box] = []
+    for i in range(len(boxes)):
+        if not drop[i]:
+            out.append(boxes[i])
+    return out
+
+
+def find_lines(grey: bytearray, width: int, height: int) -> list[Box]:
+    """Text line boxes, top to bottom then left to right."""
+    glyphs: list[Box] = []
+    for box in components(grey, width, height):
+        if _is_glyph(box):
+            glyphs.append(box)
+    lines = _chain(_join_marks(_by_left(_drop_icons(glyphs))))
+    keys: list[int] = []
+    for i, line in enumerate(lines):
+        if line.height() >= 8 and line.width() >= 4 and line.height() <= 150:
+            keys.append(((line.top + line.bottom) // 2 // 8) * 10000000000 + line.left * 100000 + i)
+    keys.sort()
+    out: list[Box] = []
+    for key in keys:
+        out.append(lines[key % 100000])
+    return out
+
+
+def _triangle(source: int, target: int) -> list[tuple[int, list[int]]]:
+    """Per output sample: first input index and weights in 1/16384 (the antialiased bilinear filter)."""
+    scale = float(source) / float(target)
+    support = scale if scale > 1.0 else 1.0
+    out: list[tuple[int, list[int]]] = []
+    for i in range(target):
+        centre = (float(i) + 0.5) * scale
+        first = max(int(centre - support + 0.5), 0)
+        last = min(int(centre + support + 0.5), source)
+        weights: list[float] = []
+        total = 0.0
+        for x in range(first, last):
+            d = (float(x) - centre + 0.5) / support
+            if d < 0.0:
+                d = -d
+            w = 1.0 - d if d < 1.0 else 0.0
+            weights.append(w)
+            total += w
+        fixed: list[int] = [0] * len(weights)
+        rest = 16384
+        widest = 0
+        for k in range(len(weights)):
+            fixed[k] = int(weights[k] / total * 16384.0 + 0.5)
+            rest -= fixed[k]
+            if fixed[k] > fixed[widest]:
+                widest = k
+        fixed[widest] += rest
+        out.append((first, fixed))
+    return out
+
+
+def signature(grey: bytearray, width: int, height: int, box: Box) -> str:
+    """Names the pixels `cut` would read: equal for an unchanged line, wherever it moved."""
+    margin = max(box.height() * 12 // 100, 1)
+    x0 = box.left - margin
+    y0 = box.top - margin
+    cw = box.width() + 2 * margin
+    ch = box.height() + 2 * margin
+    first = 2166136261
+    second = 5381
+    for y in range(ch):
+        base = min(max(y0 + y, 0), height - 1) * width
+        for x in range(cw):
+            value = int(grey[base + min(max(x0 + x, 0), width - 1)])
+            first = ((first ^ value) * 16777619) & 4294967295
+            second = (second * 33 + value) & 4294967295
+    return "".join([str(cw), " ", str(ch), " ", str(first), " ", str(second)])
+
+
+class Strip:
+    def __init__(self, pixels: list[int], width: int):
+        """32 x `width` contrast values in 0..255, `width` a multiple of 4."""
+        self.pixels = pixels
+        self.width = width
+
+
+def cut(grey: bytearray, width: int, height: int, box: Box) -> Strip:
+    """The line with a small margin, resized to height 32 and turned into contrast to its background."""
+    h = box.height()
+    margin = max(h * 12 // 100, 1)
+    x0 = box.left - margin
+    y0 = box.top - margin
+    cw = box.width() + 2 * margin
+    ch = h + 2 * margin
+    target = min(max((cw * 32 + ch // 2) // ch, 8), 1280)
+
+    columns = _triangle(cw, target)
+    rows = _triangle(ch, 32)
+    across: list[int] = [0] * (ch * target)
+    line: list[int] = [0] * cw
+    for y in range(ch):
+        base = min(max(y0 + y, 0), height - 1) * width
+        for x in range(cw):
+            line[x] = int(grey[base + min(max(x0 + x, 0), width - 1)])
+        for i in range(target):
+            first, weights = columns[i]
+            s = 0
+            for k in range(len(weights)):
+                s += line[first + k] * weights[k]
+            across[y * target + i] = s
+    small: list[int] = [0] * (32 * target)
+    for j in range(32):
+        first, weights = rows[j]
+        for i in range(target):
+            s = 1 << 27
+            for k in range(len(weights)):
+                s += across[(first + k) * target + i] * weights[k]
+            small[j * target + i] = s >> 28
+
+    border: list[int] = []
+    for i in range(target):
+        border.append(small[i])
+        border.append(small[31 * target + i])
+    for j in range(32):
+        border.append(small[j * target])
+        border.append(small[j * target + target - 1])
+    border.sort()
+    background = border[len(border) // 2]
+    peak = 32
+    for i in range(len(small)):
+        d = small[i] - background
+        if d < 0:
+            d = -d
+        small[i] = d
+        if d > peak:
+            peak = d
+    padded = (target + 3) // 4 * 4
+    pixels: list[int] = [0] * (32 * padded)
+    for j in range(32):
+        for i in range(target):
+            pixels[j * padded + i] = small[j * target + i] * 255 // peak
+    return Strip(pixels, padded)

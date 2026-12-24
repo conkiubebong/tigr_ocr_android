@@ -1,0 +1,31 @@
+"""Text search over recognised lines; no model involved."""
+from tigr_ocr_android import TextLine, Word
+from tigr_ocr_android.lines import Box
+from tigr_ocr_android.search import find, fold, errors
+
+
+def check(condition: bool, what: str):
+    if not condition:
+        raise AssertionError(what)
+
+
+def line(text: str, top: int) -> TextLine:
+    words: list[Word] = []
+    return TextLine(text, Box(0, top, 10, top + 10), 1.0, words)
+
+
+def main():
+    lines: list[TextLine] = [line("Cài đặt", 0), line("Network & internet", 20), line("Đăng nhập", 40),
+                             line("Display", 60), line("Display size and text", 80)]
+    check(find(lines, "cài ĐẶT")[0].top == 0, "case folding, Vietnamese")
+    check(find(lines, "đăng nhập")[0].top == 40, "capital D with stroke")
+    check(find(lines, "internet")[0].top == 20, "substring")
+    check(len(find(lines, "display")) == 2, "both lines hold it")
+    check(len(find(lines, "display", True)) == 1, "exact keeps the whole line")
+    check(find(lines, "Netvork & internet")[0].top == 20, "one misread letter")
+    check(len(find(lines, "Dis")) == 2 and len(find(lines, "Dix")) == 0, "short queries are strict")
+    check(errors(fold("abc"), fold("xxabcxx")) == 0 and errors(fold("abc"), fold("")) == 3, "distance")
+    print("search tests passed")
+
+
+main()

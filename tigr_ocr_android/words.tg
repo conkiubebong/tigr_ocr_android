@@ -1,0 +1,93 @@
+"""Where each word of a recognised line is on the screen."""
+from tigr_ocr_android.lines import Box
+
+
+class Word:
+    """`start` and `end` index the characters of the line's text; `left`..`right` are screen pixels."""
+
+    def __init__(self, text: str, start: int, end: int, left: int, right: int):
+        self.text = text
+        self.start = start
+        self.end = end
+        self.left = left
+        self.right = right
+
+
+def _column_x(box: Box, column: int) -> int:
+    """Screen x of the middle of a network column, by the geometry `cut` used."""
+    height = box.bottom - box.top
+    margin = max(height * 12 // 100, 1)
+    return box.left - margin + (column * 4 + 2) * (height + 2 * margin) // 32
+
+
+def _ink(grey: bytearray, width: int, box: Box) -> list[bool]:
+    """For each pixel column of the box, whether it holds any ink."""
+    # the background: the median of the rows just above and below the box
+    around: list[int] = []
+    above = max(box.top - 2, 0)
+    below = min(box.bottom + 1, len(grey) // width - 1)
+    for x in range(box.left, box.right):
+        around.append(int(grey[above * width + x]))
+        around.append(int(grey[below * width + x]))
+    around.sort()
+    background = around[len(around) // 2]
+    strongest = 0
+    for y in range(box.top, box.bottom):
+        for x in range(box.left, box.right):
+            strongest = max(strongest, abs(int(grey[y * width + x]) - background))
+    threshold = max(strongest * 3 // 10, 12)
+    out: list[bool] = []
+    for x in range(box.left, box.right):
+        dark = False
+        for y in range(box.top, box.bottom):
+            if abs(int(grey[y * width + x]) - background) > threshold:
+                dark = True
+                break
+        out.append(dark)
+    return out
+
+
+def split_words(grey: bytearray, width: int, box: Box, text: str, columns: list[int]) -> list[Word]:
+    """The words of one line, left to right. `box` must lie inside the image."""
+    out: list[Word] = []
+    if len(text) == 0 or len(columns) != len(text):
+        return out
+    ink = _ink(grey, width, box)
+    start = 0
+    left = box.left
+    i = 0
+    while i <= len(text):
+        if i < len(text) and text[i] != " ":
+            i += 1
+            continue
+        if i == len(text):
+            if i > start:
+                out.append(Word(text[start:i], start, i, left, box.right))
+            break
+        # The widest blank run between the letters on either side of the space.
+        after = i + 1
+        while after < len(text) and text[after] == " ":
+            after += 1
+        low = max(_column_x(box, columns[i - 1] if i > 0 else 0), box.left)
+        high = min(_column_x(box, columns[after] if after < len(text) else columns[i]), box.right - 1)
+        best_start = 0
+        best_end = 0
+        run = -1
+        for x in range(low, high + 1):
+            if not ink[x - box.left]:
+                if run < 0:
+                    run = x
+                if x + 1 - run > best_end - best_start:
+                    best_start = run
+                    best_end = x + 1
+            else:
+                run = -1
+        if best_end == best_start:  # touching letters: cut at the space itself
+            best_start = min(max(_column_x(box, columns[i]), left), box.right)
+            best_end = best_start
+        if i > start:
+            out.append(Word(text[start:i], start, i, left, best_start))
+        left = best_end
+        start = after
+        i = after
+    return out

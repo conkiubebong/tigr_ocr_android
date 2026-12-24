@@ -1,0 +1,387 @@
+"""The line recogniser: depthwise-separable CNN and CTC decoding, on SIMD span kernels.
+
+Activations are i16 planes (channel, then row, then column) in raw memory and
+accumulators are i32 planes. Each layer narrows with a fixed shift, calibrated on
+real screens, so every scale and bias is known when the network is loaded.
+"""
+import mem
+
+from tigr_ocr_android.charset import CHARSET
+from tigr_ocr_android.weights import values, SHIFTS
+
+HEIGHT = 32
+_C1 = 16
+_C2 = 32
+_C3 = 48
+_C4 = 64
+_SEQ = 96
+_BLOCKS = 3
+_BIG = 16384
+
+
+class Layer:
+    """Integer weights, and each bias split as high * 16384 + low for the span kernel."""
+
+    def __init__(self, weight: list[int], high: list[int], low: list[int], inputs: int, outputs: int, ratio: int):
+        self.weight = weight
+        self.high = high
+        self.low = low
+        self.inputs = inputs
+        self.outputs = outputs
+        self.ratio = ratio
+
+
+def _round(x: float) -> int:
+    if x < 0.0:
+        return -int(0.5 - x)
+    return int(x + 0.5)
+
+
+class Network:
+    def __init__(self):
+        data = values()
+        classes = len(CHARSET) + 1
+        # (kind, inputs or channels, outputs): 0 stem, 1 depthwise 3x3, 2 pointwise, 3 depthwise 1x5
+        shapes: list[tuple[int, int, int, int]] = [(0, 9, _C1, 9 * _C1)]
+        for pair in [(_C1, _C2), (_C2, _C3), (_C3, _C4)]:
+            shapes.append((1, pair[0], pair[0], 9 * pair[0]))
+            shapes.append((2, pair[0], pair[1], pair[1] * pair[0]))
+        shapes.append((2, 4 * _C4, _SEQ, _SEQ * 4 * _C4))
+        for block in range(_BLOCKS):
+            shapes.append((3, _SEQ, _SEQ, 5 * _SEQ))
+            shapes.append((2, _SEQ, _SEQ, _SEQ * _SEQ))
+        shapes.append((2, _SEQ, classes, classes * _SEQ))
+        # right shift after each layer but the last, computed by the exporter
+        shifts = SHIFTS
+        self.shifts = shifts
+        self.layers: list[Layer] = []
+        at = 0
+        current = 1.0 / 255.0
+        before = 0.0
+        for k in range(len(shapes)):
+            kind, inputs, outputs, count = shapes[k]
+            biggest = 0.0
+            for i in range(count):
+                biggest = max(biggest, abs(data[at + i]))
+            scale = max(biggest, 0.000000001) / 4140.0
+            codes: list[int] = [0] * count
+            for i in range(count):
+                codes[i] = _round(data[at + i] / scale)
+            at += count
+            unit = scale * current
+            high: list[int] = [0] * outputs
+            low: list[int] = [0] * outputs
+            for o in range(outputs):
+                bias = _round(data[at + o] / unit)
+                high[o] = bias // _BIG
+                low[o] = bias % _BIG
+            at += outputs
+            ratio = 0
+            if kind == 3:
+                before = current
+            elif kind == 2 and k > 8 and k < len(shapes) - 1:
+                ratio = max(_round(before / unit), 1)
+            self.layers.append(Layer(codes, high, low, inputs, outputs, ratio))
+            if k < len(shifts):
+                current = unit * float(1 << shifts[k])
+            else:
+                current = unit
+        if at != len(data):
+            raise ValueError("model weights do not match the network")
+        self.scale = current
+        self.classes = classes
+
+
+def _zeros(bytes: int) -> int:
+    """Zeroed memory. ARMv7 has no mem.fill, so copy from a zeroed list."""
+    address = mem.alloc(bytes)
+    blank: list[int] = [0] * 512
+    done = 0
+    while done < bytes:
+        part = min(bytes - done, 4096)
+        mem.copy(address + done, mem.address_of(blank), part)
+        done += part
+    return address
+
+
+def _constant(value: int, count: int) -> int:
+    address = mem.alloc(count * 2)
+    for i in range(count):
+        mem.write_i16(address + i * 2, value)
+    return address
+
+
+class Kernel:
+    """Scratch for one line: the constant spans that carry the biases."""
+
+    def __init__(self, longest: int):
+        self.ones = _constant(1, longest)
+        self.big = _constant(_BIG, longest)
+
+    def release(self) -> None:
+        mem.free(self.ones)
+        mem.free(self.big)
+
+    def accumulators(self, layer: Layer, positions: int) -> int:
+        """i32 planes holding each output channel's bias."""
+        acc = _zeros(layer.outputs * positions * 4)
+        high = layer.high
+        low = layer.low
+        for o in range(layer.outputs):
+            plane = acc + o * positions * 4
+            mem.muladd_i16_span(plane, self.big, positions, high[o])
+            mem.muladd_i16_span(plane, self.ones, positions, low[o])
+        return acc
+
+
+def _narrow(acc: int, count: int, shift: int, relu: bool) -> int:
+    """Narrow i32 accumulators to i16 in place and return the same buffer."""
+    if relu:
+        mem.relu_i32_i16_span(acc, acc, count, shift)
+    else:
+        mem.narrow_i32_i16_span(acc, acc, count, shift)
+    return acc
+
+
+def _pointwise(kernel: Kernel, sources: list[int], positions: int, layer: Layer) -> int:
+    """1x1 convolution. `sources` holds the start of each input plane."""
+    acc = kernel.accumulators(layer, positions)
+    weight = layer.weight
+    inputs = layer.inputs
+    for o in range(layer.outputs):
+        plane = acc + o * positions * 4
+        base = o * inputs
+        for i in range(inputs):
+            w = weight[base + i]
+            if w != 0:
+                mem.muladd_i16_span(plane, sources[i], positions, w)
+    return acc
+
+
+def _planes(start: int, channels: int, positions: int) -> list[int]:
+    out: list[int] = [0] * channels
+    for c in range(channels):
+        out[c] = start + c * positions * 2
+    return out
+
+
+def _halves(source: int, height: int, width: int, even: int, odd: int, half: int) -> None:
+    """Zero-pad a height x width plane by one and split its columns by parity.
+
+    Padded column j is source column j - 1, so `odd` takes source columns 0, 2, 4...
+    and `even` takes 1, 3, 5... from its second place on.
+    """
+    for y in range(height):
+        at = source + y * width * 2
+        e = even + (y + 1) * half * 2 + 2
+        o = odd + (y + 1) * half * 2
+        x = 0
+        while x + 1 < width:
+            mem.write_i16(o + x, mem.read_i16(at + x * 2))
+            mem.write_i16(e + x, mem.read_i16(at + x * 2 + 2))
+            x += 2
+        if x < width:
+            mem.write_i16(o + x, mem.read_i16(at + x * 2))
+
+
+def _stem(kernel: Kernel, pixels: list[int], width: int, layer: Layer) -> int:
+    """3x3, stride 2, 1 input channel: 32 x width -> 16 x width/2 x 16."""
+    out_w = width // 2
+    half = out_w + 1
+    image = mem.alloc(HEIGHT * width * 2)
+    for i in range(HEIGHT * width):
+        mem.write_i16(image + i * 2, pixels[i])
+    even = _zeros((HEIGHT + 2) * half * 2)
+    odd = _zeros((HEIGHT + 2) * half * 2)
+    _halves(image, HEIGHT, width, even, odd, half)
+    positions = 16 * out_w
+    acc = kernel.accumulators(layer, positions)
+    weight = layer.weight
+    outputs = layer.outputs
+    for o in range(outputs):
+        for k in range(9):
+            w = weight[k * outputs + o]
+            if w == 0:
+                continue
+            column = even
+            shift = 0
+            if k % 3 == 1:
+                column = odd
+            elif k % 3 == 2:
+                shift = 1
+            for y in range(16):
+                row = y * 2 + k // 3
+                mem.muladd_i16_span(acc + (o * positions + y * out_w) * 4,
+                                    column + (row * half + shift) * 2, out_w, w)
+    mem.free(image)
+    mem.free(even)
+    mem.free(odd)
+    return acc
+
+
+def _conv3(kernel: Kernel, x: int, height: int, width: int, layer: Layer, sy: int, sx: int) -> int:
+    """3x3 depthwise with zero padding."""
+    channels = layer.inputs
+    out_h = (height + sy - 1) // sy
+    out_w = (width + sx - 1) // sx
+    positions = out_h * out_w
+    acc = kernel.accumulators(layer, positions)
+    weight = layer.weight
+    wide = width + 2
+    half = out_w + 1
+    stride = half if sx == 2 else wide
+    size = (height + 2) * stride * 2
+    first = _zeros(size)
+    second = _zeros(size)
+    for c in range(channels):
+        plane = x + c * height * width * 2
+        if sx == 2:
+            _halves(plane, height, width, first, second, half)
+        else:
+            for y in range(height):
+                mem.copy(first + ((y + 1) * wide + 1) * 2, plane + y * width * 2, width * 2)
+        for k in range(9):
+            w = weight[k * channels + c]
+            if w == 0:
+                continue
+            column = first
+            shift = k % 3
+            if sx == 2:
+                if k % 3 == 1:
+                    column = second
+                    shift = 0
+                elif k % 3 == 2:
+                    shift = 1
+            for y in range(out_h):
+                row = y * sy + k // 3
+                mem.muladd_i16_span(acc + (c * positions + y * out_w) * 4,
+                                    column + (row * stride + shift) * 2, out_w, w)
+    mem.free(first)
+    mem.free(second)
+    return acc
+
+
+def _conv5(kernel: Kernel, x: int, columns: int, layer: Layer) -> int:
+    """1x5 depthwise with zero padding."""
+    channels = layer.inputs
+    acc = kernel.accumulators(layer, columns)
+    weight = layer.weight
+    padded = _zeros((columns + 4) * 2)
+    for c in range(channels):
+        mem.copy(padded + 4, x + c * columns * 2, columns * 2)
+        for k in range(5):
+            w = weight[k * channels + c]
+            if w != 0:
+                mem.muladd_i16_span(acc + c * columns * 4, padded + k * 2, columns, w)
+    mem.free(padded)
+    return acc
+
+
+def _exp(x: float) -> float:
+    """e**x for x <= 0, as (1 + x/1024)**1024: android builds have no math.exp."""
+    if x < -30.0:
+        return 0.0
+    y = 1.0 + x / 1024.0
+    for i in range(10):
+        y = y * y
+    return y
+
+
+class Reading:
+    def __init__(self, text: str, confidence: float, columns: list[int]):
+        self.text = text
+        self.confidence = confidence
+        self.columns = columns  # of each character: the network column (4 strip pixels) that read it
+
+
+def _decode(logits: int, scale: float, columns: int, classes: int) -> Reading:
+    """Greedy CTC: the best class of each column, repeats merged, blanks dropped."""
+    parts: list[str] = []
+    where: list[int] = []
+    total = 0.0
+    last = 0
+    for t in range(columns):
+        at = logits + t * 4
+        step = columns * 4
+        best = 0
+        high = mem.read_i32(at)
+        for c in range(1, classes):
+            v = mem.read_i32(at + c * step)
+            if v > high:
+                high = v
+                best = c
+        if best != 0 and best != last:
+            parts.append(CHARSET[best - 1])
+            where.append(t)
+            spread = 0.0
+            for c in range(classes):
+                spread += _exp(float(mem.read_i32(at + c * step) - high) * scale)
+            total += 1.0 / spread
+        last = best
+    first = 0
+    last_kept = len(parts)
+    while first < last_kept and parts[first] == " ":
+        first += 1
+    while last_kept > first and parts[last_kept - 1] == " ":
+        last_kept -= 1
+    none: list[int] = []
+    if first == last_kept:
+        return Reading("", 0.0, none)
+    kept: list[str] = []
+    at_column: list[int] = []
+    for i in range(first, last_kept):
+        kept.append(parts[i])
+        at_column.append(where[i])
+    return Reading("".join(kept), total / float(len(parts)), at_column)
+
+
+def recognise(net: Network, pixels: list[int], width: int) -> Reading:
+    """`pixels`: 32 x `width` contrast values in 0..255, `width` a multiple of 4."""
+    layers = net.layers
+    shifts = net.shifts
+    half = width // 2
+    columns = width // 4
+    kernel = Kernel(max(16 * half, 8 * columns))
+
+    x = _narrow(_stem(kernel, pixels, width, layers[0]), 16 * 16 * half, shifts[0], True)
+    y = _narrow(_conv3(kernel, x, 16, half, layers[1], 2, 2), _C1 * 8 * columns, shifts[1], False)
+    mem.free(x)
+    x = _narrow(_pointwise(kernel, _planes(y, _C1, 8 * columns), 8 * columns, layers[2]),
+                _C2 * 8 * columns, shifts[2], True)
+    mem.free(y)
+    y = _narrow(_conv3(kernel, x, 8, columns, layers[3], 2, 1), _C2 * 4 * columns, shifts[3], False)
+    mem.free(x)
+    x = _narrow(_pointwise(kernel, _planes(y, _C2, 4 * columns), 4 * columns, layers[4]),
+                _C3 * 4 * columns, shifts[4], True)
+    mem.free(y)
+    y = _narrow(_conv3(kernel, x, 4, columns, layers[5], 1, 1), _C3 * 4 * columns, shifts[5], False)
+    mem.free(x)
+    x = _narrow(_pointwise(kernel, _planes(y, _C3, 4 * columns), 4 * columns, layers[6]),
+                _C4 * 4 * columns, shifts[6], True)
+    mem.free(y)
+
+    # The 4x1 convolution: input row * 64 + channel is that row of that channel's plane.
+    stacked: list[int] = [0] * (4 * _C4)
+    for row in range(4):
+        for c in range(_C4):
+            stacked[row * _C4 + c] = x + (c * 4 + row) * columns * 2
+    y = _narrow(_pointwise(kernel, stacked, columns, layers[7]), _SEQ * columns, shifts[7], True)
+    mem.free(x)
+    x = y
+
+    for block in range(_BLOCKS):
+        k = 8 + block * 2
+        y = _narrow(_conv5(kernel, x, columns, layers[k]), _SEQ * columns, shifts[k], False)
+        total = _pointwise(kernel, _planes(y, _SEQ, columns), columns, layers[k + 1])
+        mem.muladd_i16_span(total, x, _SEQ * columns, layers[k + 1].ratio)
+        mem.free(y)
+        mem.free(x)
+        x = _narrow(total, _SEQ * columns, shifts[k + 1], True)
+
+    head = layers[8 + _BLOCKS * 2]
+    logits = _pointwise(kernel, _planes(x, _SEQ, columns), columns, head)
+    mem.free(x)
+    out = _decode(logits, net.scale, columns, net.classes)
+    mem.free(logits)
+    kernel.release()
+    return out

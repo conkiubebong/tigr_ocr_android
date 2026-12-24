@@ -1,0 +1,231 @@
+# The recogniser: depthwise-separable CNN with CTC. The layer shapes are those
+# the runtime's integer network expects.
+import mem
+import math
+from ops import Arena, Tensor, Store, Conv, Norm, relu, relu_back, add_into, fold_height, unfold_height
+
+SEQ = 96
+
+
+class Separable:
+    """3x3 depthwise, 1x1 pointwise, ReLU."""
+
+    def __init__(self, store: Store, inputs: int, outputs: int, sy: int, sx: int, seed: int):
+        self.depth = Conv(store, inputs, inputs, 3, 3, sy, sx, 1, 1, True, False, seed)
+        self.depth_norm = Norm(store, inputs)
+        self.point = Conv(store, inputs, outputs, 1, 1, 1, 1, 0, 0, False, False, seed + 1)
+        self.point_norm = Norm(store, outputs)
+        self.out = Tensor(0, 0, 0, 0, 0)
+
+    def forward(self, arena: Arena, x: Tensor, ones: int, training: bool) -> Tensor:
+        y = self.depth_norm.forward(arena, self.depth.forward(arena, x, ones), ones, training)
+        y = self.point_norm.forward(arena, self.point.forward(arena, y, ones), ones, training)
+        relu(y)
+        self.out = y
+        return y
+
+    def backward(self, arena: Arena, g: Tensor, ones: int) -> Tensor:
+        relu_back(self.out, g)
+        g = self.point.backward(arena, self.point_norm.backward(arena, g, ones), ones)
+        return self.depth.backward(arena, self.depth_norm.backward(arena, g, ones), ones)
+
+
+class Sequence:
+    """Along the line: 1x5 depthwise, 1x1 pointwise, residual."""
+
+    def __init__(self, store: Store, seed: int):
+        self.depth = Conv(store, SEQ, SEQ, 1, 5, 1, 1, 0, 2, True, False, seed)
+        self.depth_norm = Norm(store, SEQ)
+        self.point = Conv(store, SEQ, SEQ, 1, 1, 1, 1, 0, 0, False, False, seed + 1)
+        self.point_norm = Norm(store, SEQ)
+        self.out = Tensor(0, 0, 0, 0, 0)
+
+    def forward(self, arena: Arena, x: Tensor, ones: int, training: bool) -> Tensor:
+        y = self.depth_norm.forward(arena, self.depth.forward(arena, x, ones), ones, training)
+        y = self.point_norm.forward(arena, self.point.forward(arena, y, ones), ones, training)
+        add_into(y, x)
+        relu(y)
+        self.out = y
+        return y
+
+    def backward(self, arena: Arena, g: Tensor, ones: int) -> Tensor:
+        relu_back(self.out, g)
+        inner = self.point.backward(arena, self.point_norm.backward(arena, g, ones), ones)
+        inner = self.depth.backward(arena, self.depth_norm.backward(arena, inner, ones), ones)
+        add_into(inner, g)
+        return inner
+
+
+class Net:
+    def __init__(self, classes: int, seed: int):
+        self.classes = classes
+        store = Store(400000)
+        self.store = store
+        self.stem = Conv(store, 1, 16, 3, 3, 2, 2, 1, 1, False, False, seed)
+        self.stem_norm = Norm(store, 16)
+        self.block2 = Separable(store, 16, 32, 2, 2, seed + 10)
+        self.block3 = Separable(store, 32, 48, 2, 1, seed + 20)
+        self.block4 = Separable(store, 48, 64, 1, 1, seed + 30)
+        self.collapse = Conv(store, 256, SEQ, 1, 1, 1, 1, 0, 0, False, False, seed + 40)
+        self.collapse_norm = Norm(store, SEQ)
+        self.seq: list[Sequence] = [Sequence(store, seed + 50), Sequence(store, seed + 60), Sequence(store, seed + 70)]
+        self.head = Conv(store, SEQ, classes, 1, 1, 1, 1, 0, 0, False, True, seed + 80)
+        self.arena = Arena(64000000)
+        self.ones = 0
+        self.ones_size = 0
+        self.stem_out = Tensor(0, 0, 0, 0, 0)
+        self.tall = Tensor(0, 0, 0, 0, 0)
+        self.collapsed = Tensor(0, 0, 0, 0, 0)
+
+    def norms(self) -> list[Norm]:
+        """Every normalisation, in network order."""
+        out: list[Norm] = [self.stem_norm]
+        for block in [self.block2, self.block3, self.block4]:
+            out.append(block.depth_norm)
+            out.append(block.point_norm)
+        out.append(self.collapse_norm)
+        for step in self.seq:
+            out.append(step.depth_norm)
+            out.append(step.point_norm)
+        return out
+
+    def _ones(self, count: int):
+        if count > self.ones_size:
+            mem.free(self.ones)
+            self.ones = mem.alloc(count * 4)
+            self.ones_size = count
+            for i in range(count):
+                mem.write_u32(self.ones + i * 4, 1065353216)  # 1.0
+
+    def input(self, n: int, width: int) -> Tensor:
+        """A zeroed batch [1][n][32][width]; start of a step."""
+        self.arena.used = 0
+        self._ones(n * 16 * width)
+        return Tensor(self.arena.zeros(n * 32 * width), 1, n, 32, width)
+
+    def forward(self, x: Tensor, training: bool) -> Tensor:
+        """Logits [classes][n][1][width / 4]."""
+        a = self.arena
+        ones = self.ones
+        y = self.stem_norm.forward(a, self.stem.forward(a, x, ones), ones, training)
+        relu(y)
+        self.stem_out = y
+        y = self.block2.forward(a, y, ones, training)
+        y = self.block3.forward(a, y, ones, training)
+        y = self.block4.forward(a, y, ones, training)
+        self.tall = y
+        y = self.collapse_norm.forward(a, self.collapse.forward(a, fold_height(a, y), ones), ones, training)
+        relu(y)
+        self.collapsed = y
+        for step in self.seq:
+            y = step.forward(a, y, ones, training)
+        return self.head.forward(a, y, ones)
+
+    def backward(self, grad: Tensor):
+        """Adds the gradient of every parameter to the store."""
+        a = self.arena
+        ones = self.ones
+        g = self.head.backward(a, grad, ones)
+        for i in range(len(self.seq)):
+            g = self.seq[len(self.seq) - 1 - i].backward(a, g, ones)
+        relu_back(self.collapsed, g)
+        g = self.collapse.backward(a, self.collapse_norm.backward(a, g, ones), ones)
+        g = unfold_height(a, g, self.tall)
+        g = self.block4.backward(a, g, ones)
+        g = self.block3.backward(a, g, ones)
+        g = self.block2.backward(a, g, ones)
+        relu_back(self.stem_out, g)
+        self.stem.backward(a, self.stem_norm.backward(a, g, ones), ones)
+
+
+def ctc(logits: Tensor, n: int, steps: int, labels: list[int], grad: Tensor, weight: float) -> float:
+    """The CTC loss of sample `n` over its first `steps` columns; adds `weight` times
+    its gradient with respect to the logits into `grad`. Class 0 is the blank."""
+    classes = logits.c
+    span = logits.span()
+    stride = logits.w
+    probs: list[float] = [0.0] * (steps * classes)
+    for t in range(steps):
+        top = -1.0e30
+        for k in range(classes):
+            v = mem.read_f32(logits.data + (k * span + n * stride + t) * 4)
+            probs[t * classes + k] = v
+            if v > top:
+                top = v
+        total = 0.0
+        for k in range(classes):
+            e = math.exp(probs[t * classes + k] - top)
+            probs[t * classes + k] = e
+            total += e
+        for k in range(classes):
+            probs[t * classes + k] /= total
+
+    # the label with a blank around every character
+    states = 2 * len(labels) + 1
+    ext: list[int] = [0] * states
+    for i in range(len(labels)):
+        ext[2 * i + 1] = labels[i]
+
+    # forward, each column rescaled to sum 1; the loss is the sum of the scale logs
+    alpha: list[float] = [0.0] * (steps * states)
+    scales: list[float] = [0.0] * steps
+    loss = 0.0
+    for t in range(steps):
+        total = 0.0
+        low = max(states - 2 * (steps - t), 0)
+        high = min(2 * t + 2, states)
+        for s in range(low, high):
+            value = 0.0
+            if t == 0:
+                value = 1.0 if s < 2 else 0.0
+            else:
+                row = (t - 1) * states
+                value = alpha[row + s]
+                if s > 0:
+                    value += alpha[row + s - 1]
+                if s > 1 and ext[s] != 0 and ext[s] != ext[s - 2]:
+                    value += alpha[row + s - 2]
+            value *= probs[t * classes + ext[s]]
+            alpha[t * states + s] = value
+            total += value
+        if total <= 0.0:
+            return -1.0
+        for s in range(low, high):
+            alpha[t * states + s] /= total
+        scales[t] = total
+        loss -= math.log(total)
+    # only the last two states end a path
+    last = (steps - 1) * states
+    ending = alpha[last + states - 1] + alpha[last + states - 2]
+    if ending <= 0.0:
+        return -1.0
+    loss -= math.log(ending)
+
+    beta: list[float] = [0.0] * states
+    beta[states - 1] = 1.0
+    beta[states - 2] = 1.0
+    column: list[float] = [0.0] * classes
+    t = steps - 1
+    while t >= 0:
+        for k in range(classes):
+            column[k] = probs[t * classes + k]
+        total = 0.0
+        for s in range(states):
+            total += alpha[t * states + s] * beta[s]
+        for s in range(states):
+            column[ext[s]] -= alpha[t * states + s] * beta[s] / total
+        for k in range(classes):
+            at = grad.data + (k * span + n * stride + t) * 4
+            mem.write_f32(at, mem.read_f32(at) + weight * column[k])
+        if t > 0:
+            before: list[float] = [0.0] * states
+            for s in range(states):
+                value = beta[s] * probs[t * classes + ext[s]]
+                if s + 1 < states:
+                    value += beta[s + 1] * probs[t * classes + ext[s + 1]]
+                if s + 2 < states and ext[s + 2] != 0 and ext[s + 2] != ext[s]:
+                    value += beta[s + 2] * probs[t * classes + ext[s + 2]]
+                before[s] = value / scales[t]
+            beta = before
+        t -= 1
+    return loss

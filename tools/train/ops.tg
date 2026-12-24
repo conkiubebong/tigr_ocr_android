@@ -1,0 +1,338 @@
+# float32 layers on raw memory, forward and backward. A tensor is [C][N][H][W]:
+# one channel of the whole batch is one contiguous span.
+import mem
+import math
+
+
+class Arena:
+    """Activations of one step: allocated by bumping, released all at once."""
+
+    def __init__(self, floats: int):
+        self.base = mem.alloc(floats * 4)
+        self.size = floats * 4
+        self.used = 0
+
+    def take(self, floats: int) -> int:
+        need = (floats * 4 + 63) // 64 * 64
+        if self.used + need > self.size:
+            raise ValueError("the arena is too small")
+        address = self.base + self.used
+        self.used += need
+        return address
+
+    def zeros(self, floats: int) -> int:
+        address = self.take(floats)
+        mem.fill(address, 0, floats * 4)
+        return address
+
+
+class Tensor:
+    def __init__(self, data: int, c: int, n: int, h: int, w: int):
+        self.data = data
+        self.c = c
+        self.n = n
+        self.h = h
+        self.w = w
+
+    def span(self) -> int:
+        """Values of one channel."""
+        return self.n * self.h * self.w
+
+    def count(self) -> int:
+        return self.c * self.n * self.h * self.w
+
+
+def like(arena: Arena, x: Tensor) -> Tensor:
+    return Tensor(arena.zeros(x.count()), x.c, x.n, x.h, x.w)
+
+
+class Store:
+    """Every learned value in one block, so that workers can share and add them."""
+
+    def __init__(self, capacity: int):
+        self.p = mem.alloc(capacity * 4)
+        self.g = mem.alloc(capacity * 4)
+        self.m = mem.alloc(capacity * 4)
+        self.v = mem.alloc(capacity * 4)
+        self.capacity = capacity
+        self.used = 0
+        # where each tensor starts, and whether weight decay applies to it
+        self.starts: list[int] = []
+        self.counts: list[int] = []
+        self.decays: list[bool] = []
+
+    def add(self, count: int, decay: bool) -> int:
+        """The offset (in floats) of a new tensor."""
+        if self.used + count > self.capacity:
+            raise ValueError("the parameter store is too small")
+        start = self.used
+        self.used += count
+        self.starts.append(start)
+        self.counts.append(count)
+        self.decays.append(decay)
+        return start
+
+
+class Conv:
+    """`depthwise`: one filter per channel. Otherwise every input feeds every output."""
+
+    def __init__(self, store: Store, inputs: int, outputs: int, kh: int, kw: int, sy: int, sx: int,
+                 ph: int, pw: int, depthwise: bool, bias: bool, seed: int):
+        self.store = store
+        self.inputs = inputs
+        self.outputs = outputs
+        self.kh = kh
+        self.kw = kw
+        self.sy = sy
+        self.sx = sx
+        self.ph = ph
+        self.pw = pw
+        self.depthwise = depthwise
+        self.per_group = 1 if depthwise else inputs
+        count = outputs * self.per_group * kh * kw
+        self.weight = store.add(count, True)
+        self.bias = store.add(outputs, False) if bias else -1
+        bound = math.sqrt(6.0 / float(self.per_group * kh * kw))
+        if bias:  # the classifier starts small
+            bound = bound * 0.25
+        state = seed * 1000003 + 12345
+        for i in range(count):
+            state = (state * 1103515245 + 12345) % 2147483648
+            u = float(state >> 7) / 16777216.0
+            mem.write_f32(store.p + (self.weight + i) * 4, (u * 2.0 - 1.0) * bound)
+        self.x = Tensor(0, 0, 0, 0, 0)
+
+    def pointwise(self) -> bool:
+        return self.kh == 1 and self.kw == 1 and self.sy == 1 and self.sx == 1 and self.ph == 0 and self.pw == 0
+
+    def forward(self, arena: Arena, x: Tensor, ones: int) -> Tensor:
+        self.x = x
+        out_h = (x.h + 2 * self.ph - self.kh) // self.sy + 1
+        out_w = (x.w + 2 * self.pw - self.kw) // self.sx + 1
+        out = Tensor(arena.zeros(self.outputs * x.n * out_h * out_w), self.outputs, x.n, out_h, out_w)
+        span = out.span()
+        weights = self.store.p + self.weight * 4
+        if self.pointwise():
+            for o in range(self.outputs):
+                first = 0 if not self.depthwise else o
+                last = x.c if not self.depthwise else o + 1
+                for i in range(first, last):
+                    w = mem.read_f32(weights + (o * self.per_group + i - first) * 4)
+                    mem.muladd_f32_span(out.data + o * span * 4, x.data + i * span * 4, span, w)
+        else:
+            rows = x.h + 2 * self.ph
+            run = out_w + self.kw
+            mark = arena.used
+            split = arena.take(self.sx * rows * run)
+            for i in range(x.c):
+                for n in range(x.n):
+                    self._split(x, i, n, split, rows, run)
+                    if self.depthwise:
+                        self._apply(out, i, n, split, rows, run, weights + i * self.kh * self.kw * 4)
+                    else:
+                        for o in range(self.outputs):
+                            at = (o * self.per_group + i) * self.kh * self.kw
+                            self._apply(out, o, n, split, rows, run, weights + at * 4)
+            arena.used = mark
+        if self.bias >= 0:
+            for o in range(self.outputs):
+                mem.muladd_f32_span(out.data + o * span * 4, ones, span,
+                                    mem.read_f32(self.store.p + (self.bias + o) * 4))
+        return out
+
+    def _split(self, x: Tensor, i: int, n: int, split: int, rows: int, run: int):
+        """The padded input, its columns dealt into `sx` rows so that every tap is contiguous."""
+        mem.fill(split, 0, self.sx * rows * run * 4)
+        source = x.data + (i * x.span() + n * x.h * x.w) * 4
+        for y in range(x.h):
+            if self.sx == 1:
+                mem.copy(split + ((y + self.ph) * run + self.pw) * 4, source + y * x.w * 4, x.w * 4)
+            else:
+                for col in range(x.w):
+                    at = col + self.pw
+                    target = ((at % self.sx) * rows + y + self.ph) * run + at // self.sx
+                    mem.write_u32(split + target * 4, int(mem.read_u32(source + (y * x.w + col) * 4)))
+
+    def _apply(self, out: Tensor, o: int, n: int, split: int, rows: int, run: int, weights: int):
+        base = out.data + (o * out.span() + n * out.h * out.w) * 4
+        for dy in range(self.kh):
+            for dx in range(self.kw):
+                w = mem.read_f32(weights + (dy * self.kw + dx) * 4)
+                for y in range(out.h):
+                    tap = ((dx % self.sx) * rows + y * self.sy + dy) * run + dx // self.sx
+                    mem.muladd_f32_span(base + y * out.w * 4, split + tap * 4, out.w, w)
+
+    def backward(self, arena: Arena, gout: Tensor, ones: int) -> Tensor:
+        x = self.x
+        gin = like(arena, x)
+        span = gout.span()
+        weights = self.store.p + self.weight * 4
+        grads = self.store.g + self.weight * 4
+        if self.bias >= 0:
+            for o in range(self.outputs):
+                at = self.store.g + (self.bias + o) * 4
+                mem.write_f32(at, mem.read_f32(at) + mem.dot_f32_span(gout.data + o * span * 4, ones, span))
+        if self.pointwise():
+            for o in range(self.outputs):
+                first = 0 if not self.depthwise else o
+                last = x.c if not self.depthwise else o + 1
+                for i in range(first, last):
+                    at = (o * self.per_group + i - first) * 4
+                    target = gout.data + o * span * 4
+                    mem.muladd_f32_span(gin.data + i * span * 4, target, span, mem.read_f32(weights + at))
+                    mem.write_f32(grads + at, mem.read_f32(grads + at)
+                                  + mem.dot_f32_span(target, x.data + i * span * 4, span))
+            return gin
+        rows = x.h + 2 * self.ph
+        run = gout.w + self.kw
+        mark = arena.used
+        split = arena.take(self.sx * rows * run)
+        back = arena.take(self.sx * rows * run)
+        for i in range(x.c):
+            for n in range(x.n):
+                self._split(x, i, n, split, rows, run)
+                mem.fill(back, 0, self.sx * rows * run * 4)
+                first = i if self.depthwise else 0
+                last = i + 1 if self.depthwise else self.outputs
+                for o in range(first, last):
+                    at = i if self.depthwise else o * self.per_group + i
+                    self._collect(gout, o, n, split, back, rows, run, at * self.kh * self.kw * 4)
+                self._join(gin, i, n, back, rows, run)
+        arena.used = mark
+        return gin
+
+    def _collect(self, gout: Tensor, o: int, n: int, split: int, back: int, rows: int, run: int, offset: int):
+        base = gout.data + (o * gout.span() + n * gout.h * gout.w) * 4
+        for dy in range(self.kh):
+            for dx in range(self.kw):
+                at = offset + (dy * self.kw + dx) * 4
+                w = mem.read_f32(self.store.p + self.weight * 4 + at)
+                total = 0.0
+                for y in range(gout.h):
+                    tap = ((dx % self.sx) * rows + y * self.sy + dy) * run + dx // self.sx
+                    mem.muladd_f32_span(back + tap * 4, base + y * gout.w * 4, gout.w, w)
+                    total += mem.dot_f32_span(base + y * gout.w * 4, split + tap * 4, gout.w)
+                grad = self.store.g + self.weight * 4 + at
+                mem.write_f32(grad, mem.read_f32(grad) + total)
+
+    def _join(self, gin: Tensor, i: int, n: int, back: int, rows: int, run: int):
+        target = gin.data + (i * gin.span() + n * gin.h * gin.w) * 4
+        for y in range(gin.h):
+            if self.sx == 1:
+                mem.muladd_f32_span(target + y * gin.w * 4, back + ((y + self.ph) * run + self.pw) * 4, gin.w, 1.0)
+            else:
+                for col in range(gin.w):
+                    at = col + self.pw
+                    source = ((at % self.sx) * rows + y + self.ph) * run + at // self.sx
+                    mem.write_u32(target + (y * gin.w + col) * 4, int(mem.read_u32(back + source * 4)))
+
+
+class Norm:
+    """Batch normalisation of each channel over the batch and the image."""
+
+    def __init__(self, store: Store, channels: int):
+        self.store = store
+        self.channels = channels
+        self.gamma = store.add(channels, False)
+        self.beta = store.add(channels, False)
+        for c in range(channels):
+            mem.write_f32(store.p + (self.gamma + c) * 4, 1.0)
+        # running statistics, used when not training; [mean..., variance...]
+        self.running = mem.alloc(channels * 8)
+        for c in range(channels):
+            mem.write_f32(self.running + (channels + c) * 4, 1.0)
+        self.hat = 0
+        self.scales: list[float] = [0.0] * 1
+
+    def forward(self, arena: Arena, x: Tensor, ones: int, training: bool) -> Tensor:
+        out = like(arena, x)
+        hat = like(arena, x)
+        span = x.span()
+        self.scales = [0.0] * x.c
+        for c in range(x.c):
+            source = x.data + c * span * 4
+            mean = mem.read_f32(self.running + c * 4)
+            variance = mem.read_f32(self.running + (self.channels + c) * 4)
+            if training:
+                mean = mem.dot_f32_span(source, ones, span) / float(span)
+            centred = out.data + c * span * 4
+            mem.copy(centred, source, span * 4)
+            mem.muladd_f32_span(centred, ones, span, -mean)
+            if training:
+                variance = mem.dot_f32_span(centred, centred, span) / float(span)
+                keep = mem.read_f32(self.running + c * 4)
+                mem.write_f32(self.running + c * 4, keep * 0.99 + mean * 0.01)
+                keep = mem.read_f32(self.running + (self.channels + c) * 4)
+                mem.write_f32(self.running + (self.channels + c) * 4, keep * 0.99 + variance * 0.01)
+            inverse = 1.0 / math.sqrt(variance + 0.00001)
+            normal = hat.data + c * span * 4
+            mem.muladd_f32_span(normal, centred, span, inverse)
+            gamma = mem.read_f32(self.store.p + (self.gamma + c) * 4)
+            mem.fill(centred, 0, span * 4)
+            mem.muladd_f32_span(centred, ones, span, mem.read_f32(self.store.p + (self.beta + c) * 4))
+            mem.muladd_f32_span(centred, normal, span, gamma)
+            self.scales[c] = gamma * inverse
+        self.hat = hat.data
+        return out
+
+    def backward(self, arena: Arena, gout: Tensor, ones: int) -> Tensor:
+        gin = like(arena, gout)
+        span = gout.span()
+        for c in range(gout.c):
+            gy = gout.data + c * span * 4
+            hat = self.hat + c * span * 4
+            total = mem.dot_f32_span(gy, ones, span)
+            along = mem.dot_f32_span(gy, hat, span)
+            at = self.store.g + (self.gamma + c) * 4
+            mem.write_f32(at, mem.read_f32(at) + along)
+            at = self.store.g + (self.beta + c) * 4
+            mem.write_f32(at, mem.read_f32(at) + total)
+            scale = self.scales[c]
+            target = gin.data + c * span * 4
+            mem.muladd_f32_span(target, gy, span, scale)
+            mem.muladd_f32_span(target, ones, span, -scale * total / float(span))
+            mem.muladd_f32_span(target, hat, span, -scale * along / float(span))
+        return gin
+
+
+def relu(x: Tensor):
+    """In place."""
+    data = x.data
+    for i in range(x.count()):
+        if int(mem.read_u32(data + i * 4)) >= 2147483648:
+            mem.write_u32(data + i * 4, 0)
+
+
+def relu_back(out: Tensor, grad: Tensor):
+    """Zero the gradient, in place, wherever the ReLU output is zero."""
+    data = out.data
+    target = grad.data
+    for i in range(out.count()):
+        if int(mem.read_u32(data + i * 4)) == 0:
+            mem.write_u32(target + i * 4, 0)
+
+
+def add_into(target: Tensor, source: Tensor):
+    mem.muladd_f32_span(target.data, source.data, target.count(), 1.0)
+
+
+def fold_height(arena: Arena, x: Tensor) -> Tensor:
+    """[C][N][H][W] to [C*H][N][1][W]: what a convolution over the whole height reads."""
+    out = Tensor(arena.take(x.count()), x.c * x.h, x.n, 1, x.w)
+    for c in range(x.c):
+        for n in range(x.n):
+            for y in range(x.h):
+                mem.copy(out.data + ((c * x.h + y) * x.n + n) * x.w * 4,
+                         x.data + (((c * x.n + n) * x.h + y) * x.w) * 4, x.w * 4)
+    return out
+
+
+def unfold_height(arena: Arena, g: Tensor, x: Tensor) -> Tensor:
+    """The inverse of `fold_height`, for the gradient."""
+    out = Tensor(arena.take(x.count()), x.c, x.n, x.h, x.w)
+    for c in range(x.c):
+        for n in range(x.n):
+            for y in range(x.h):
+                mem.copy(out.data + (((c * x.n + n) * x.h + y) * x.w) * 4,
+                         g.data + ((c * x.h + y) * x.n + n) * x.w * 4, x.w * 4)
+    return out

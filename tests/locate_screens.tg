@@ -1,0 +1,87 @@
+# Tap points on real screens: every word of 3 or more letters that Android reports
+# is searched for with locate(); a hit is a tap point inside that node's bounds.
+#
+#   locate_screens.exe DIR NAME... [--show]
+import fs
+import sys
+from tigr_ocr_android import Reader, TextLine
+from tigr_ocr_android.lines import grey_from_pixels
+from tigr_ocr_android.search import locate
+
+def attribute(node: str, name: str) -> str:
+    at = node.find(" " + name + "=\"")
+    if at < 0:
+        return ""
+    start = at + len(name) + 3
+    end = start
+    while node[end] != "\"":
+        end += 1
+    value = node[start:end]
+    value = value.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'")
+    return value.replace("&#10;", " ").replace("&amp;", "&")
+
+
+def squeeze(text: str) -> str:
+    parts: list[str] = []
+    for part in text.split(" "):
+        if len(part) > 0:
+            parts.append(part)
+    return " ".join(parts)
+
+
+def bounds(value: str) -> list[int]:
+    out: list[int] = []
+    for part in value.replace("][", ",").replace("[", "").replace("]", "").split(","):
+        out.append(int(part))
+    return out
+
+
+def screen(path: str, reader: Reader) -> list[TextLine]:
+    data = fs.read_bytes(path)
+    width = int(data[0]) + int(data[1]) * 256
+    height = int(data[4]) + int(data[5]) * 256
+    start = len(data) - width * height * 4
+    body = bytearray(width * height * 4)
+    for i in range(len(body)):
+        body[i] = u8(int(data[start + i]))
+    return reader.read(grey_from_pixels(body, width, height, 4), width, height)
+
+
+def main():
+    args = sys.argv
+    folder = args[1]
+    show = args[len(args) - 1] == "--show"
+    words = 0
+    hits = 0
+    reader = Reader()
+    for index in range(2, len(args)):
+        name = args[index]
+        if name == "--show":
+            continue
+        lines = screen(folder + "/" + name + ".raw", reader)
+        xml = fs.read_text(folder + "/" + name + ".xml")
+        for node in xml.split("<node"):
+            want = squeeze(attribute(node, "text"))
+            if len(want) == 0:
+                continue
+            box = bounds(attribute(node, "bounds"))
+            if box[2] - box[0] < 4 or box[3] - box[1] < 4:
+                continue
+            for word in want.split(" "):
+                if len(word) < 3:
+                    continue
+                words += 1
+                inside = False
+                for match in locate(lines, word):
+                    x = match.tap_x()
+                    y = match.tap_y()
+                    if x >= box[0] and x <= box[2] and y >= box[1] and y <= box[3]:
+                        inside = True
+                if inside:
+                    hits += 1
+                elif show:
+                    print("  " + name + ": no tap point for '" + word + "'")
+    print("words", words, "tap point inside the node", hits)
+
+
+main()

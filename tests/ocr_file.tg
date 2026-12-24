@@ -1,0 +1,36 @@
+"""Read a raw `screencap` dump (width, height, format, colour space, RGBA) and print its text.
+
+    ocr_file screen.raw
+"""
+import fs
+import sys
+
+from tigr_ocr_android import Reader
+from tigr_ocr_android.lines import grey_from_pixels, find_lines
+
+
+def u32(data: bytearray, at: int) -> int:
+    return int(data[at]) | (int(data[at + 1]) << 8) | (int(data[at + 2]) << 16) | (int(data[at + 3]) << 24)
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("usage: ocr_file screen.raw")
+        sys.exit(2)
+    data: list[int] = fs.read_bytes(sys.argv[1])
+    raw = bytearray(len(data))
+    for i in range(len(data)):
+        raw[i] = u8(data[i])
+    width = u32(raw, 0)
+    height = u32(raw, 4)
+    body = raw[len(raw) - width * height * 4:]
+    grey = grey_from_pixels(body, width, height, 4)
+    boxes = find_lines(grey, width, height)
+    reader = Reader()
+    print("screen", width, height, "lines", len(boxes))
+    for box in boxes:
+        line = reader.read_box(grey, width, height, box)
+        print(line.left, line.top, line.right, line.bottom, int(line.confidence * 100.0), line.text)
+
+
+main()

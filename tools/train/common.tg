@@ -1,0 +1,116 @@
+# Shared by the trainer and the exporter: data batches, decoding, scoring, checkpoints.
+import fs
+import mem
+from data import Source, Random, Sample
+from model import Net
+from ops import Tensor
+
+
+def corpus_files(path: str) -> list[str]:
+    out: list[str] = []
+    for line in fs.read_text(path).split("\n"):
+        if len(line.strip()) > 0:
+            out.append(line.strip())
+    return out
+
+
+def pool_of(source: Source, random: Random, count: int) -> list[Sample]:
+    """Samples in order of width, so that a batch wastes little on padding."""
+    items: list[Sample] = []
+    keys: list[int] = []
+    for i in range(count):
+        items.append(source.sample(random))
+        keys.append(items[i].width * 100000 + i)
+    keys.sort()
+    out: list[Sample] = []
+    for key in keys:
+        out.append(items[key % 100000])
+    return out
+
+
+def load_batch(net: Net, samples: list[Sample]) -> Tensor:
+    width = 8
+    for s in samples:
+        width = max(width, s.width)
+    x = net.input(len(samples), width)
+    for n in range(len(samples)):
+        s = samples[n]
+        for y in range(32):
+            row = x.data + (n * 32 + y) * width * 4
+            for i in range(s.width):
+                mem.write_f32(row + i * 4, float(s.pixels[y * s.width + i]) / 255.0)
+    return x
+
+
+def distance(a: list[int], b: list[int]) -> int:
+    row: list[int] = [0] * (len(b) + 1)
+    for j in range(len(b) + 1):
+        row[j] = j
+    for i in range(len(a)):
+        diagonal = row[0]
+        row[0] = i + 1
+        for j in range(len(b)):
+            above = row[j + 1]
+            row[j + 1] = min(above + 1, row[j] + 1, diagonal + (0 if a[i] == b[j] else 1))
+            diagonal = above
+    return row[len(b)]
+
+
+def decode(logits: Tensor, n: int, steps: int) -> list[int]:
+    """Best class per column, repeats and blanks removed."""
+    out: list[int] = []
+    last = 0
+    span = logits.span()
+    for t in range(steps):
+        best = 0
+        top = -1.0e30
+        for k in range(logits.c):
+            v = mem.read_f32(logits.data + (k * span + n * logits.w + t) * 4)
+            if v > top:
+                top = v
+                best = k
+        if best != 0 and best != last:
+            out.append(best)
+        last = best
+    return out
+
+
+class Score:
+    def __init__(self, cer: float, exact: float):
+        self.cer = cer
+        self.exact = exact
+
+
+def evaluate(net: Net, lines: list[Sample]) -> Score:
+    edits = 0
+    chars = 0
+    exact = 0
+    at = 0
+    while at < len(lines):
+        batch: list[Sample] = []
+        for i in range(at, min(at + 8, len(lines))):
+            batch.append(lines[i])
+        at += 8
+        logits = net.forward(load_batch(net, batch), False)
+        for n in range(len(batch)):
+            got = decode(logits, n, batch[n].width // 4)
+            wrong = distance(got, batch[n].labels)
+            edits += wrong
+            chars += len(batch[n].labels)
+            if wrong == 0:
+                exact += 1
+    return Score(float(edits) / float(chars), float(exact) / float(len(lines)))
+
+
+def read_floats(path: str, addresses: list[int], counts: list[int]):
+    data = fs.read_bytes(path)
+    total = 0
+    for count in counts:
+        total += count * 4
+    if len(data) != total:
+        raise ValueError(path + " does not fit this network")
+    at = 0
+    for k in range(len(addresses)):
+        for i in range(counts[k] * 4):
+            mem.write_u8(addresses[k] + i, int(data[at]))
+            at += 1

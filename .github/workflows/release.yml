@@ -1,0 +1,17 @@
+# A push checks the layout and runs tests/run_tests.ps1. A tag vX.Y.Z also publishes the module ZIP.
+name: release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  module:
+    uses: conkiubebong/Tigr/.github/workflows/module-release.yml@main
+    with:
+      daomai-release: v0.2.41

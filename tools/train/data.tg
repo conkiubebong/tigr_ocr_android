@@ -1,0 +1,310 @@
+# Synthetic text lines drawn with the Android fonts. The crop, resize and contrast
+# steps are the runtime's own `cut`, so training sees what recognition sees.
+import fs
+from render import Canvas
+from tigr_ocr_android.charset import CHARSET
+from tigr_ocr_android.lines import Box, cut
+
+_TONED: list[str] = ["áàảãạ", "ắằẳẵặ", "ấầẩẫậ", "éèẻẽẹ", "ếềểễệ", "íìỉĩị", "óòỏõọ", "ốồổỗộ", "ớờởỡợ",
+                     "úùủũụ", "ứừửữự", "ýỳỷỹỵ"]
+_VOWELS = "aăâeêioôơuưy"
+_ONSETS: list[str] = ["", "b", "c", "ch", "d", "đ", "g", "gh", "gi", "h", "k", "kh", "l", "m", "n", "ng", "ngh",
+                      "nh", "p", "ph", "qu", "r", "s", "t", "th", "tr", "v", "x"]
+_NUCLEI: list[str] = ["a", "ă", "â", "e", "ê", "i", "o", "ô", "ơ", "u", "ư", "y", "ai", "ao", "au", "âu", "ay",
+                      "ây", "eo", "êu", "ia", "iê", "iu", "oa", "oă", "oe", "oi", "ôi", "ơi", "ua", "uâ", "uê",
+                      "ui", "uô", "uơ", "uy", "ưa", "ưi", "ươ", "ưu", "yê", "iêu", "yêu", "oai", "oay", "uôi",
+                      "ươi", "ươu", "uyê"]
+_CODAS: list[str] = ["", "", "", "c", "ch", "m", "n", "ng", "nh", "p", "t"]
+_UI = """Cài đặt Kết nối Thông báo Âm thanh Màn hình Bảo mật Quyền riêng tư Tài khoản Sao lưu
+Đăng nhập Đăng ký Mật khẩu Tiếp tục Hủy bỏ Đồng ý Xác nhận Tìm kiếm Tải xuống Chia sẻ Xóa Sửa Lưu
+Trang chủ Giỏ hàng Thanh toán Đơn hàng Khuyến mãi Tin nhắn Cuộc gọi Danh bạ Máy ảnh Thư viện
+Settings Connections Wi-Fi Bluetooth Notifications Display Battery Storage Apps About phone
+Search Cancel OK Allow Deny Install Uninstall Update Open Close Back Next Done Retry Skip
+Google Play Store Chrome YouTube Gmail Maps Photos Camera Messages Contacts Clock Calendar
+Learn more language languages Add System Network internet Sound vibration Connected devices"""
+_SYMBOL_WORDS: list[str] = [".", ",", "?", "!", ":", "…", ")", "%"]
+_PREFIXES: list[str] = ["(", "• ", "- ", "“", "@", "#", "+ "]
+_UNITS: list[str] = ["KB", "MB", "GB", "ms", "km", "°C"]
+_MONEY: list[str] = ["đ", " đ", "₫", " VND"]
+
+
+class Random:
+    """xorshift: each worker owns one, seeded differently."""
+
+    def __init__(self, seed: int):
+        self.state = (seed * 1000000007 + 88172645463325252) & 0x3fffffffffffffff
+        for i in range(8):
+            self.next()
+
+    def next(self) -> int:
+        s = self.state
+        s ^= (s & 0x1ffffffffffff) << 13
+        s ^= s >> 7
+        s ^= (s & 0x1fffffffffff) << 17
+        self.state = s
+        return s
+
+    def below(self, n: int) -> int:
+        return self.next() % n
+
+    def between(self, low: int, high: int) -> int:
+        return low + self.next() % (high - low + 1)
+
+    def real(self) -> float:
+        return float(self.next() % 1000000) / 1000000.0
+
+
+def _two(n: int) -> str:
+    return ("0" if n < 10 else "") + str(n)
+
+
+class Sample:
+    def __init__(self, pixels: list[int], width: int, labels: list[int], text: str):
+        self.pixels = pixels
+        self.width = width
+        self.labels = labels
+        self.text = text
+
+
+class Source:
+    def __init__(self, fonts: str, corpus: list[str]):
+        """`fonts`: folder of the Android .ttf files; `corpus`: text files to take words from."""
+        self.canvas = Canvas()
+        files: list[str] = ["Roboto-Regular.ttf", "RobotoStatic-Regular.ttf", "NotoSerif-Regular.ttf",
+                            "NotoSerif-Bold.ttf", "NotoSerif-Italic.ttf", "SourceSansPro-Regular.ttf",
+                            "SourceSansPro-Bold.ttf", "SourceSansPro-SemiBold.ttf", "SourceSansPro-Italic.ttf",
+                            "DroidSansMono.ttf", "CutiveMono.ttf", "ComingSoon.ttf",
+                            "CarroisGothicSC-Regular.ttf", "DancingScript-Regular.ttf"]
+        for name in files:
+            self.canvas.load(fonts + "/" + name)
+        # Roboto draws Android's interface; it is picked half of the time.
+        self.faces: list[str] = ["Roboto", "Noto Serif", "Source Sans Pro", "Droid Sans Mono", "Cutive Mono",
+                                 "Coming Soon", "Carrois Gothic SC", "Dancing Script"]
+        self.cache: dict[str, int] = {}
+        self.index: dict[str, int] = {}
+        for i in range(len(CHARSET)):
+            self.index[CHARSET[i]] = i + 1
+        seen: dict[str, int] = {}
+        self.words: list[str] = []
+        for path in corpus:
+            word: list[str] = []
+            for ch in fs.read_text(path):
+                if (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z"):
+                    word.append(ch)
+                    continue
+                if len(word) >= 2 and len(word) <= 14:
+                    w = "".join(word)
+                    if w not in seen:
+                        seen[w] = 1
+                        self.words.append(w)
+                word = []
+        if len(self.words) < 500:
+            raise ValueError("the corpus has too few words")
+        self.ui: list[str] = _UI.replace("\n", " ").split(" ")
+
+    def _syllable(self, r: Random) -> str:
+        nucleus = _NUCLEI[r.below(len(_NUCLEI))]
+        if r.real() < 0.8:
+            # one tone mark, on the last vowel that carries a diacritic, else the first
+            at = 0
+            for i in range(len(nucleus)):
+                if nucleus[i] in "ăâêôơư":
+                    at = i
+            vowel = _VOWELS.find(nucleus[at])
+            if vowel >= 0:
+                marked = _TONED[vowel][r.below(5)]
+                parts: list[str] = []
+                for i in range(len(nucleus)):
+                    parts.append(marked if i == at else nucleus[i])
+                nucleus = "".join(parts)
+        return _ONSETS[r.below(len(_ONSETS))] + nucleus + _CODAS[r.below(len(_CODAS))]
+
+    def _grouped(self, n: int, separator: str) -> str:
+        digits = str(n)
+        parts: list[str] = []
+        for i in range(len(digits)):
+            if i > 0 and (len(digits) - i) % 3 == 0:
+                parts.append(separator)
+            parts.append(digits[i])
+        return "".join(parts)
+
+    def _number(self, r: Random) -> str:
+        limit = 10
+        for i in range(r.below(7)):
+            limit *= 10
+        n = r.below(limit)
+        kind = r.below(9)
+        if kind == 0:
+            return str(r.below(24)) + ":" + _two(r.below(60))
+        if kind == 1:
+            return str(r.between(1, 31)) + "/" + str(r.between(1, 12)) + "/" + str(r.between(2019, 2030))
+        if kind == 2:
+            return self._grouped(n, ".") + _MONEY[r.below(len(_MONEY))]
+        if kind == 3:
+            return "$" + self._grouped(n, ",") + "." + _two(r.below(100))
+        if kind == 4:
+            return str(r.below(101)) + "%"
+        if kind == 5:
+            return str(r.below(100)) + "." + str(r.below(1000)) + " " + _UNITS[r.below(len(_UNITS))]
+        if kind == 6:
+            digits: list[str] = ["0"]
+            for i in range(9):
+                digits.append(str(r.below(10)))
+            return "".join(digits)
+        if kind == 7:
+            return "v" + str(r.below(20)) + "." + str(r.below(20)) + "." + str(r.below(20))
+        return str(n)
+
+    def _noise(self, r: Random) -> str:
+        out: list[str] = []
+        for i in range(r.between(1, 8)):
+            if r.real() < 0.8:
+                out.append(CHARSET[r.between(1, 94)])
+            else:
+                out.append(CHARSET[r.between(1, len(CHARSET) - 1)])
+        return "".join(out)
+
+    def text(self, r: Random) -> str:
+        style = r.real()
+        counts: list[int] = [1, 1, 2, 2, 3, 3, 4, 5, 6]
+        parts: list[str] = []
+        for k in range(counts[r.below(len(counts))]):
+            roll = r.real()
+            part = ""
+            if style < 0.45:  # Vietnamese
+                if roll < 0.85:
+                    part = self._syllable(r)
+                elif roll < 0.93:
+                    part = self._number(r)
+                else:
+                    part = self.ui[r.below(len(self.ui))]
+            elif style < 0.72:  # English
+                if roll < 0.8:
+                    part = self.words[r.below(len(self.words))]
+                elif roll < 0.9:
+                    part = self._number(r)
+                else:
+                    part = self.ui[r.below(len(self.ui))]
+            elif style < 0.86:
+                part = self.ui[r.below(len(self.ui))]
+            else:
+                part = self._noise(r) if roll < 0.6 else self._number(r)
+            case = r.real()
+            if case < 0.12:
+                part = part.upper()
+            elif case < 0.30 and len(part) > 0:
+                part = part[0:1].upper() + part[1:len(part)]
+            # punctuation inside a line, as in running interface text
+            if r.real() < 0.08:
+                part += "," if r.real() < 0.7 else "."
+            parts.append(part)
+            if r.real() < 0.03:
+                parts.append("•" if r.real() < 0.7 else "·")
+        text = " ".join(parts)
+        if r.real() < 0.15:
+            text += _SYMBOL_WORDS[r.below(len(_SYMBOL_WORDS))]
+        if r.real() < 0.05:
+            text = _PREFIXES[r.below(len(_PREFIXES))] + text
+        if r.real() < 0.03:
+            text = self.words[r.below(len(self.words))].lower() + "@" + self.words[r.below(len(self.words))].lower() + ".com"
+        if r.real() < 0.03:
+            text = "https://" + self.words[r.below(len(self.words))].lower() + ".vn/?id=" + str(r.below(999))
+        kept: list[str] = []
+        for ch in text:
+            if ch in self.index and len(kept) < 48:
+                kept.append(ch)
+        out = "".join(kept).strip()
+        return out if len(out) > 0 else "OK"
+
+    def _font(self, face: str, size: int, weight: int, italic: bool) -> int:
+        key = face + ":" + str(size) + ":" + str(weight) + (":i" if italic else "")
+        if key not in self.cache:
+            if len(self.cache) >= 600:
+                for old in self.cache.keys():
+                    self.canvas.release(self.cache[old])
+                self.cache = {}
+            self.cache[key] = self.canvas.font(face, size, weight, italic)
+        return self.cache[key]
+
+    def sample(self, r: Random) -> Sample:
+        text = self.text(r)
+        # few sizes and weights: every new GDI font goes through the system's one font host
+        sizes: list[int] = [18, 22, 26, 30, 38, 48]
+        size = sizes[r.below(len(sizes))]
+        weights: list[int] = [400, 400, 400, 300, 500, 700]
+        italic = r.real() < 0.05
+        font = 0
+        for attempt in range(12):
+            face = self.faces[0] if r.real() < 0.5 else self.faces[r.between(1, len(self.faces) - 1)]
+            font = self._font(face, size, weights[r.below(len(weights))], italic)
+            if self.canvas.supports(font, text):
+                break
+            font = 0
+        if font == 0:
+            font = self._font("Roboto", size, 400, False)
+            if not self.canvas.supports(font, text):
+                return self.sample(r)
+        width, height = self.canvas.draw(font, text, size, size // 2)
+        ink = self.canvas.coverage(width, height)
+
+        left = width
+        top = height
+        right = 0
+        bottom = 0
+        for y in range(height):
+            row = y * width
+            for x in range(width):
+                if ink[row + x] > u8(40):
+                    left = min(left, x)
+                    right = max(right, x + 1)
+                    top = min(top, y)
+                    bottom = max(bottom, y + 1)
+        if right <= left:
+            return self.sample(r)
+        if r.real() < 0.05:  # links: the underline may cross descenders
+            line = min(top + size * 4 // 5 + r.between(1, max(2, size // 6)), height - 3)
+            for y in range(line, line + max(1, size // 16)):
+                for x in range(left, right):
+                    ink[y * width + x] = u8(255)
+            bottom = max(bottom, line + max(1, size // 16))
+        # a row of dashes or dots keeps the line's scale
+        tall = max(bottom - top, size * 55 // 100)
+        middle = (top + bottom) // 2
+        jitter = max(tall // 10, 1)
+        box = Box(left + r.between(-jitter, jitter), middle - tall // 2 + r.between(-jitter, jitter),
+                  right + r.between(-jitter, jitter), middle + (tall + 1) // 2 + r.between(-jitter, jitter))
+
+        # colours: any pair with enough contrast, light or dark background
+        backgrounds: list[int] = [255, 250, 242, 18, 0, 33, r.below(256)]
+        bg = backgrounds[r.below(len(backgrounds))]
+        inks: list[int] = [0, 30, 60, 100, 140, 180, 220, 255, r.below(256)]
+        fg = 0 if bg > 127 else 255
+        for attempt in range(6):
+            candidate = inks[r.below(len(inks))]
+            if abs(candidate - bg) >= 70:
+                fg = candidate
+                break
+        slope = r.between(-18, 18) if r.real() < 0.15 else 0
+        noise = r.between(1, 6) if r.real() < 0.15 else 0
+        grey = bytearray(width * height)
+        for y in range(height):
+            row = y * width
+            for x in range(width):
+                v = bg + (fg - bg) * int(ink[row + x]) // 255 + slope * x // width
+                if noise > 0:
+                    v += r.between(-noise, noise)
+                grey[row + x] = u8(min(max(v, 0), 255))
+        strip = cut(grey, width, height, box)
+        if strip.width > 640:
+            return self.sample(r)
+        labels: list[int] = []
+        for ch in text:
+            labels.append(self.index[ch])
+        # CTC needs a column per label and one more between repeats
+        need = len(labels)
+        for i in range(1, len(labels)):
+            if labels[i] == labels[i - 1]:
+                need += 1
+        if strip.width // 4 < need:
+            return self.sample(r)
+        return Sample(strip.pixels, strip.width, labels, text)

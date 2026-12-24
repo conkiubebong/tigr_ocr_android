@@ -1,0 +1,84 @@
+
+
+def _symbols() -> list[int]:
+    """The symbols ordered by code length, then by value: the canonical code."""
+    out: list[int] = []
+    for length in range(1, 16):
+        for s in range(len(_LENGTHS)):
+            if _LENGTHS[s] == length:
+                out.append(s)
+    return out
+
+
+def values() -> list[float]:
+    """Every weight and bias, in network order."""
+    codes: list[int] = []
+    parts: list[str] = [__PARTS__]
+    for part in parts:
+        high = -1
+        for ch in part:
+            c = ord(ch)
+            digit = c - 36 if c > 92 else c - 35
+            if high < 0:
+                high = digit
+            else:
+                codes.append(high * 91 + digit)
+                high = -1
+    at = 0
+    buffer = 0
+    held = 0
+
+    count: list[int] = [0] * 16
+    for length in _LENGTHS:
+        count[length] += 1
+    count[0] = 0
+    order = _symbols()
+    top = (1 << (_BITS - 1)) - 1
+    out: list[float] = []
+    for t in range(len(_SIZES)):
+        size = _SIZES[t]
+        channels = _CHANNELS[t]
+        tapped = _TAPPED[t] == 1
+        steps: list[float] = []
+        for o in range(channels):
+            while held < 16:
+                buffer = (buffer << 13) | codes[at]
+                at += 1
+                held += 13
+            held -= 16
+            ratio = buffer >> held
+            buffer &= (1 << held) - 1
+            steps.append(_WEIGHT_TOPS[t] * float(ratio) / 65535.0 / float(top))
+        per = size // channels
+        for k in range(size):
+            code = 0
+            first = 0
+            index = 0
+            symbol = -1
+            length = 1
+            while symbol < 0:
+                if held == 0:
+                    buffer = codes[at]
+                    at += 1
+                    held = 13
+                held -= 1
+                code |= (buffer >> held) & 1
+                here = count[length]
+                if code - first < here:
+                    symbol = order[index + code - first]
+                index += here
+                first = (first + here) << 1
+                code <<= 1
+                length += 1
+            buffer &= (1 << held) - 1
+            out.append(float(symbol - top) * steps[k % channels if tapped else k // per])
+        for o in range(channels):
+            while held < 16:
+                buffer = (buffer << 13) | codes[at]
+                at += 1
+                held += 13
+            held -= 16
+            bias = (buffer >> held) - 32768
+            buffer &= (1 << held) - 1
+            out.append(float(bias) / 32767.0 * _BIAS_TOPS[t])
+    return out

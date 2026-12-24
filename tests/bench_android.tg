@@ -1,0 +1,59 @@
+"""Time each stage on the phone: bench_android screen.raw [workers] (prints the text of the last run)."""
+import fs
+import mem
+import sys
+
+from tigr_ocr_android import Reader
+from tigr_ocr_android.lines import grey_from_pixels, find_lines
+from tigr_ocr_android.android.parallel import read_boxes
+
+
+@extern("C", dll="libc.so", name="clock_gettime")
+def c_clock_gettime(clock: i32, out: usize) -> i32: pass
+@extern("C", dll="libc.so", name="mmap")
+def c_mmap(address: usize, length: usize, protection: i32, flags: i32, descriptor: i32, offset: usize) -> usize: pass
+
+
+def u32_at(data: list[int], at: int) -> int:
+    return data[at] | (data[at + 1] << 8) | (data[at + 2] << 16) | (data[at + 3] << 24)
+
+
+def main():
+    clock = int(c_mmap(usize(0), usize(4096), i32(3), i32(34), i32(-1), usize(0)))
+
+    def now() -> int:
+        c_clock_gettime(i32(1), usize(clock))
+        return mem.read_u64(clock) * 1000 + mem.read_u64(clock + 8) // 1000000
+
+    data: list[int] = fs.read_bytes(sys.argv[1])
+    width = u32_at(data, 0)
+    height = u32_at(data, 4)
+    skip = len(data) - width * height * 4
+    body = bytearray(width * height * 4)
+    for i in range(len(body)):
+        body[i] = u8(data[skip + i])
+
+    t = now()
+    reader = Reader()
+    print("load model ms", now() - t)
+    t = now()
+    grey = grey_from_pixels(body, width, height, 4)
+    print("grey ms", now() - t)
+    t = now()
+    boxes = find_lines(grey, width, height)
+    print("find lines ms", now() - t, "lines", len(boxes))
+    for workers in [1, 4, 6, 8]:
+        reader.cache = {}
+        t = now()
+        lines = read_boxes(reader, grey, width, height, boxes, workers)
+        print("recognise workers", workers, "ms", now() - t)
+    t = now()
+    same = read_boxes(reader, grey, width, height, boxes)
+    print("unchanged screen ms", now() - t, "lines", len(same))
+    if len(sys.argv) > 2:
+        for line in read_boxes(reader, grey, width, height, boxes):
+            if line.confidence >= 0.6:
+                print(line.left, line.top, line.right, line.bottom, int(line.confidence * 100.0), line.text)
+
+
+main()
